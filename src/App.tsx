@@ -86,6 +86,7 @@ export default function App() {
   const [selectorLoading, setSelectorLoading] = useState(false);
   const [selectorError, setSelectorError] = useState<string | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const [apiUnavailable, setApiUnavailable] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
 
   const loadInitialState = useCallback(async () => {
@@ -99,9 +100,12 @@ export default function App() {
       setEtherscanKeyConfigured(meta.etherscanKeyConfigured);
       setSnapshot(snap);
       setTests(testData.tests);
+      setApiUnavailable(false);
       setRefreshKey((k) => k + 1);
     } catch {
-      // handled cleanly by WS reconnect + empty honest state
+      // Statik deployment (örn. yalnız dist sunan hosting) veya arka uç kapalı:
+      // sessiz boş durum yerine kullanıcıya açık bildirim göster.
+      setApiUnavailable(true);
     }
   }, []);
 
@@ -242,6 +246,15 @@ export default function App() {
           >
             Sağlayıcılar
           </button>
+        </div>
+      )}
+
+      {apiUnavailable && (
+        <div className="shrink-0 border-b border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-[12px] text-amber-200">
+          <span className="font-semibold">API sunucusuna ulaşılamıyor.</span> Bu sayfa yalnızca ön yüz (statik
+          dosyalar) sunuyor gibi görünüyor — /api uçları ve WebSocket yok. Uygulamanın tamamı için
+          <span className="font-semibold"> tsx server.ts </span>
+          ile çalışan arka uç gerekir (bkz. DEPLOY.md).
         </div>
       )}
 
