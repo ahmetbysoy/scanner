@@ -4,7 +4,6 @@ import type {
   SupportedChainId,
   TestResultItem,
   TimeframeKey,
-  TokenPreset,
   TrackerSnapshot,
 } from './types/wfi.ts';
 import {
@@ -49,6 +48,7 @@ const EMPTY_SNAPSHOT: TrackerSnapshot = {
   binanceDepth: null,
   signals: [],
   anomalies: [],
+  dataQualityGate: { blocked: false, reasons: [], evaluatedAt: 0 },
   sources: [],
   ingestion: {
     lastProcessedBlock: null,
@@ -78,7 +78,6 @@ const EMPTY_SNAPSHOT: TrackerSnapshot = {
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('chart');
   const [snapshot, setSnapshot] = useState<TrackerSnapshot>(EMPTY_SNAPSHOT);
-  const [presets, setPresets] = useState<TokenPreset[]>([]);
   const [providers, setProviders] = useState<ProviderComparisonItem[]>([]);
   const [etherscanKeyConfigured, setEtherscanKeyConfigured] = useState(false);
   const [tests, setTests] = useState<TestResultItem[]>([]);
@@ -95,7 +94,6 @@ export default function App() {
         fetchSnapshot(),
         fetchTests(),
       ]);
-      setPresets(meta.presets);
       setProviders(meta.providers);
       setEtherscanKeyConfigured(meta.etherscanKeyConfigured);
       setSnapshot(snap);
@@ -244,6 +242,7 @@ export default function App() {
               chainId={activeChainId}
               signals={snapshot.signals}
               anomalies={snapshot.anomalies}
+              dataQualityGate={snapshot.dataQualityGate}
             />
           </div>
         )}
@@ -275,7 +274,6 @@ export default function App() {
 
       <TokenSelectorModal
         open={selectorOpen}
-        presets={presets}
         isSubmitting={selectorLoading}
         errorText={selectorError}
         onClose={() => setSelectorOpen(false)}

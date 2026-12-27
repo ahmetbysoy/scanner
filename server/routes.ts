@@ -3,13 +3,15 @@ import type { PublicTokenSearchResult, SupportedChainId, TimeframeKey } from '..
 import {
   getChainConfigs,
   getProviderComparisons,
-  getVerifiedPresets,
   isValidAddress,
   isValidBinanceSymbol,
   isValidChainId,
   normalizeAddress,
 } from './config.ts';
 import { querySingleWalletMetric, queryWalletHistory } from './db.ts';
+import { getTimeframeSeconds } from './config.ts';
+import { queryIndicatorCandles, querySignalHistory } from './signalHistory.ts';
+import { runBacktest } from './backtest.ts';
 import { fetchPublicTrendingTokens, searchPublicTokensDexScreener } from './external.ts';
 import { loadPublicBinanceUsdtSymbols, matchBinanceSymbolForBase } from './publicSymbols.ts';
 import { readTokenMetadataOnChain } from './rpc.ts';
@@ -39,7 +41,6 @@ export function createApiRouter(tracker: WfiTracker): express.Router {
           explorerUrl: configs[1].explorerUrl,
         },
       ],
-      presets: getVerifiedPresets(),
       providers: getProviderComparisons(),
       etherscanKeyConfigured: Boolean((process.env.ETHERSCAN_API_KEY ?? '').trim()),
     });
@@ -145,13 +146,17 @@ export function createApiRouter(tracker: WfiTracker): express.Router {
   });
 
   router.post('/api/timeframe', async (req: Request, res: Response) => {
-    const tf = typeof req.body?.timeframe === 'string' ? req.body.timeframe : '';
-    if (!VALID_TIMEFRAMES.includes(tf as TimeframeKey)) {
-      res.status(400).json({ error: 'Geçersiz zaman dilimi. Desteklenenler: 1m, 5m, 15m, 1h, 4h, 1d.' });
-      return;
+    try {
+      const tf = typeof req.body?.timeframe === 'string' ? req.body.timeframe : '';
+      if (!VALID_TIMEFRAMES.includes(tf as TimeframeKey)) {
+        res.status(400).json({ error: 'Geçersiz zaman dilimi. Desteklenenler: 1m, 5m, 15m, 1h, 4h, 1d.' });
+        return;
+      }
+      const snapshot = await tracker.setTimeframe(tf as TimeframeKey);
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Zaman dilimi değiştirilemedi.' });
     }
-    const snapshot = await tracker.setTimeframe(tf as TimeframeKey);
-    res.json(snapshot);
   });
 
   router.post('/api/scan/earlier', async (_req: Request, res: Response) => {
@@ -226,6 +231,39 @@ export function createApiRouter(tracker: WfiTracker): express.Router {
 
   router.get('/api/relationships', (_req: Request, res: Response) => {
     res.json({ edges: tracker.getRelationships() });
+  });
+
+  router.get('/api/signals/history', (req: Request, res: Response) => {
+    try {
+      const active = tracker.getActiveToken();
+      if (!active) {
+        res.status(404).json({ error: 'Önce bir token seçilmelidir.' });
+        return;
+      }
+      const limit = Math.min(1000, Math.max(10, Number(req.query.limit ?? 200) || 200));
+      res.json({ signals: querySignalHistory(active.chainId, active.address, limit) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Sinyal geçmişi okunamadı.' });
+    }
+  });
+
+  router.get('/api/backtest', (req: Request, res: Response) => {
+    try {
+      const active = tracker.getActiveToken();
+      if (!active) {
+        res.status(404).json({ error: 'Önce bir token seçilmelidir.' });
+        return;
+      }
+      const timeframe = (
+        VALID_TIMEFRAMES.includes(String(req.query.timeframe) as TimeframeKey) ? String(req.query.timeframe) : tracker.getTimeframe()
+      ) as TimeframeKey;
+      const bucketMs = getTimeframeSeconds(timeframe) * 1000;
+      const candles = queryIndicatorCandles(active.chainId, active.address, timeframe);
+      const signals = querySignalHistory(active.chainId, active.address, 1000);
+      res.json(runBacktest({ timeframe, bucketMs, candles, signals }));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Backtest hesaplanamadı.' });
+    }
   });
 
   router.get('/api/health', (_req: Request, res: Response) => {

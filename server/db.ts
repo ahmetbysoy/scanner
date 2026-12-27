@@ -370,6 +370,31 @@ function initializeSchema(db: DatabaseSync): void {
       started_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS signal_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      base_id TEXT NOT NULL,
+      window_key TEXT NOT NULL,
+      chain_id INTEGER NOT NULL,
+      token_address TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      state TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      title TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      inputs_json TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      emitted_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      outcome_status TEXT NOT NULL DEFAULT 'PENDING',
+      outcome_horizon_minutes INTEGER,
+      outcome_entry_price REAL,
+      outcome_exit_price REAL,
+      outcome_net_return_pct REAL,
+      outcome_evaluated_at INTEGER,
+      UNIQUE (base_id, window_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_signal_history_pending ON signal_history (chain_id, token_address, outcome_status);
+
     CREATE TABLE IF NOT EXISTS anomalies (
       id TEXT PRIMARY KEY,
       chain_id INTEGER NOT NULL,

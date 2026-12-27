@@ -6,9 +6,10 @@ interface SignalsPanelProps {
   chainId: SupportedChainId;
   signals: SignalEventItem[];
   anomalies: AnomalyEventItem[];
+  dataQualityGate?: { blocked: boolean; reasons: string[]; evaluatedAt: number };
 }
 
-export function SignalsPanel({ chainId, signals, anomalies }: SignalsPanelProps) {
+export function SignalsPanel({ chainId, signals, anomalies, dataQualityGate }: SignalsPanelProps) {
   function signalTone(state: SignalEventItem['state']): string {
     switch (state) {
       case 'ALICI BASKISI':
@@ -30,6 +31,16 @@ export function SignalsPanel({ chainId, signals, anomalies }: SignalsPanelProps)
   return (
     <div className="h-full overflow-y-auto bg-[#0b0f17] px-5 py-4">
       <div className="mx-auto grid max-w-7xl grid-cols-1 gap-8 lg:grid-cols-2">
+        {dataQualityGate?.blocked && (
+          <div className="lg:col-span-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-[12px] text-amber-200">
+            <div className="font-semibold">Veri kalite kapısı aktif — yeni sinyal üretilmiyor</div>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+              {dataQualityGate.reasons.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         <section>
           <div className="border-b border-slate-800 pb-3">
             <h2 className="text-[15px] font-semibold text-slate-100">

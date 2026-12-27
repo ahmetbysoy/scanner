@@ -1,9 +1,13 @@
 import type {
   BinanceTradeEvent,
+  IndicatorPoint,
   NormalizedSwapEvent,
   NormalizedTransferEvent,
+  PoolInfo,
+  SignalEventItem,
   SupportedChainId,
   TestResultItem,
+  TimeframeKey,
   TokenInfo,
   WalletMetricRow,
 } from '../src/types/wfi.ts';
@@ -14,9 +18,23 @@ import {
   markBlockReorged,
   querySwaps,
 } from './db.ts';
-import { detectAnomalies } from './signals.ts';
+import { detectAnomalies, generateSignals } from './signals.ts';
 import { runConfirmationSweep } from './confirmations.ts';
 import { resolveResumeFromBlock } from './resume.ts';
+import { buildIndicatorSeries } from './flowEngine.ts';
+import { analyzeWallets } from './analyzer.ts';
+import { applySignalLifecycle } from './signalLifecycle.ts';
+import { getTimeframeSeconds } from './config.ts';
+import {
+  processPendingSignalOutcomes,
+  queryIndicatorCandles,
+  querySignalHistory,
+  saveSignalHistoryBatch,
+} from './signalHistory.ts';
+import { runBacktest } from './backtest.ts';
+import { buildWalletScorecards } from './scorecard.ts';
+import { decideAlarm } from './alarms.ts';
+import { evaluateDataQualityGate } from './dataQuality.ts';
 
 export type ScenarioOutcome = { status: TestResultItem['status']; evidence: string };
 
@@ -467,5 +485,434 @@ export function runWhaleDetectionScenario(params: {
   return {
     status: 'PASS',
     evidence: `Dinamik eşik=${threshold.toFixed(2)} ${token.symbol}. Senaryo: kayıtlı ${bigSwaps.length} eşik üstü işlemin tamamı WHALE_MOVE/LARGE_SELL olarak tespit edildi; canlı turda ${liveBigMoveAnomalies} anomali üretildi.`,
+  };
+}
+
+/**
+ * A5 — whaleNetFlow yalnızca swap'ten hesaplanır doğrulaması.
+ * Kayıtlı GERÇEK swap/transfer/cüzdan verisiyle buildIndicatorSeries iki kez
+ * çalıştırılır (transferli ve transfersiz); whaleNetFlow serisi BİREBİR aynı
+ * olmalıdır (transferler akışa katkı vermez).
+ */
+export function runWhaleTransferExclusionScenario(params: {
+  token: TokenInfo;
+  swaps: NormalizedSwapEvent[];
+  transfers: NormalizedTransferEvent[];
+  wallets: WalletMetricRow[];
+  pools: PoolInfo[];
+  whaleThresholdTokens: number | null;
+  timeframe: TimeframeKey;
+}): ScenarioOutcome {
+  const { token, swaps, transfers, wallets, pools, whaleThresholdTokens, timeframe } = params;
+  const base = {
+    chainId: token.chainId,
+    token,
+    timeframe,
+    ohlcv: [],
+    swaps,
+    wallets,
+    pools,
+    anomalies: [],
+    binanceTrades: [],
+    whaleThresholdTokens,
+  };
+  const withTransfers = buildIndicatorSeries({ ...base, transfers });
+  const withoutTransfers = buildIndicatorSeries({ ...base, transfers: [] });
+  const flowWith = withTransfers.series.map((p) => [p.timestamp, p.whaleNetFlow] as const);
+  const flowWithout = new Map(withoutTransfers.series.map((p) => [p.timestamp, p.whaleNetFlow] as const));
+  // Transferler yalnızca (swap'i olmayan) mumun VARLIĞINI değiştirebilir;
+  // karşılaştırma her iki çalıştırmada da bulunan mumlar üzerinde yapılır.
+  const common = flowWith.filter(([ts]) => flowWithout.has(ts));
+  const diffs = common.filter(([ts, v]) => flowWithout.get(ts) !== v);
+  if (diffs.length > 0) {
+    return {
+      status: 'FAIL',
+      evidence: `${diffs.length} mumda whaleNetFlow transferlerden etkilendi (örn. ts=${diffs[0][0]}).`,
+    };
+  }
+  const whaleBuckets = flowWith.filter(([, v]) => v !== null).length;
+  const whaleWallets = wallets.filter((w) => w.categories.includes('WHALE')).length;
+  return {
+    status: 'PASS',
+    evidence: `whaleNetFlow serisi transferli/transfersiz çalıştırmada birebir aynı (${whaleBuckets} whale mumu, ${whaleWallets} WHALE cüzdan). Transferler exchangeInflow/Outflow ve newWalletInflow metriklerinde ayrı tutuldu.`,
+  };
+}
+
+/**
+ * A7 — walletAccumulation/Distribution artık brüt DEX hacminin kopyası değil:
+ * cüzdan başına NET akış. Her mumda accumulation ≤ dexBuyVolume ve
+ * distribution ≤ dexSellVolume olmalı; veri yeterliyse en az bir mumda KESİN
+ * eşitsizlik (aynı cüzdanın aynı mumda alıp satması) gözlemlenmeli.
+ */
+export function runNetFlowNotGrossScenario(params: {
+  token: TokenInfo;
+  swaps: NormalizedSwapEvent[];
+  transfers: NormalizedTransferEvent[];
+  wallets: WalletMetricRow[];
+  pools: PoolInfo[];
+  whaleThresholdTokens: number | null;
+  timeframe: TimeframeKey;
+}): ScenarioOutcome {
+  const { token, swaps, transfers, wallets, pools, whaleThresholdTokens, timeframe } = params;
+  const { series } = buildIndicatorSeries({
+    chainId: token.chainId,
+    token,
+    timeframe,
+    ohlcv: [],
+    swaps,
+    transfers,
+    wallets,
+    pools,
+    anomalies: [],
+    binanceTrades: [],
+    whaleThresholdTokens,
+  });
+  const violations = series.filter(
+    (p) => (p.walletAccumulation ?? 0) > (p.dexBuyVolume ?? 0) + 1e-9 || (p.walletDistribution ?? 0) > (p.dexSellVolume ?? 0) + 1e-9,
+  );
+  if (violations.length > 0) {
+    return { status: 'FAIL', evidence: `${violations.length} mumda net akış brüt hacmi aştı (imkansız).` };
+  }
+  const strict = series.filter(
+    (p) => (p.dexBuyVolume ?? 0) - (p.walletAccumulation ?? 0) > 1e-9 || (p.dexSellVolume ?? 0) - (p.walletDistribution ?? 0) > 1e-9,
+  );
+  const totalBuy = series.reduce((a, p) => a + (p.dexBuyVolume ?? 0), 0);
+  const totalAcc = series.reduce((a, p) => a + (p.walletAccumulation ?? 0), 0);
+  return {
+    status: strict.length > 0 ? 'PASS' : 'LIMITED',
+    evidence: strict.length > 0
+      ? `${strict.length} mumda net ≠ brüt (aynı cüzdan karşı yönlü işlem yaptı): toplam DEX alım ${totalBuy.toFixed(2)} vs cüzdan-net birikim ${totalAcc.toFixed(2)} ${token.symbol} — metrikler artık ayrışıyor.`
+      : `Kayıtlı pencerede aynı mumda karşı yönlü işlem yapan cüzdan yok (net=brüt); eşitsizlik gözlenemedi ama sınır sağlandı.`,
+  };
+}
+
+/**
+ * A6 — WHALE etiketi: pencere başı bakiyesine göre en yüksek %10; borsa ve
+ * kontratlar elenir. Kayıtlı gerçek cüzdan/bakiye verisiyle analyzeWallets.
+ */
+export function runWhaleTopDecileScenario(params: {
+  chainId: SupportedChainId;
+  token: TokenInfo;
+  swaps: NormalizedSwapEvent[];
+  transfers: NormalizedTransferEvent[];
+  pools: PoolInfo[];
+}): ScenarioOutcome {
+  const { chainId, token, swaps, transfers, pools } = params;
+  const rows = analyzeWallets(chainId, token, swaps, transfers, pools, null);
+  const whales = rows.filter((r) => r.categories.includes('WHALE'));
+  const candidates = rows.filter(
+    (r) =>
+      r.currentBalance !== null &&
+      r.currentBalance - r.netFlow > 0 &&
+      r.entityType !== 'EXCHANGE' &&
+      r.entityType !== 'SMART_CONTRACT' &&
+      r.entityType !== 'DEX_ROUTER' &&
+      r.entityType !== 'LIQUIDITY_POOL' &&
+      r.entityType !== 'BRIDGE',
+  );
+  const expected = Math.ceil(candidates.length * 0.1);
+  if (whales.length !== expected) {
+    return {
+      status: 'FAIL',
+      evidence: `WHALE sayısı ${whales.length} ≠ beklenen en yüksek %10 (${expected}/${candidates.length} aday).`,
+    };
+  }
+  const nonUserWhales = whales.filter(
+    (w) => w.entityType === 'EXCHANGE' || w.entityType === 'SMART_CONTRACT' || w.entityType === 'DEX_ROUTER' || w.entityType === 'LIQUIDITY_POOL' || w.entityType === 'BRIDGE',
+  );
+  if (nonUserWhales.length > 0) {
+    return { status: 'FAIL', evidence: `${nonUserWhales.length} borsa/kontrat adresine WHALE verildi (örn. ${nonUserWhales[0].address}).` };
+  }
+  if (whales.length === 0) {
+    return { status: 'LIMITED', evidence: 'Pencere başı bakiyesi bilinen kullanıcı cüzdanı yok (doğrulanmış bakiye kaydı yok).' };
+  }
+  // Pencere başı bakiye sıralaması: whale olmayan herhangi bir adayın bakiyesi,
+  // en küçük whale bakiyesinden büyük olamaz.
+  const whaleBalances = whales.map((w) => (w.currentBalance ?? 0) - w.netFlow);
+  const minWhale = Math.min(...whaleBalances);
+  const outsider = candidates.find(
+    (c) => !c.categories.includes('WHALE') && (c.currentBalance ?? 0) - c.netFlow > minWhale + 1e-9,
+  );
+  if (outsider) {
+    return { status: 'FAIL', evidence: `WHALE olmayan adayın pencere başı bakiyesi whale diliminden büyük: ${outsider.address}.` };
+  }
+  const singleTxOnly = rows.some((r) => !r.categories.includes('WHALE') && (r.maxTxSize ?? 0) > 0);
+  return {
+    status: 'PASS',
+    evidence: `WHALE = pencere başı bakiyesine göre en yüksek %10: ${whales.length}/${candidates.length} aday (borsa/kontrat/altyapı elendi). Tek büyük işlemle WHALE alan: yok${singleTxOnly ? ' (eşik dışı büyük işlemli cüzdanlar mevcut ve etiketlenmedi)' : ''}.`,
+  };
+}
+
+/**
+ * A8 — DEX ve Binance dengesizliği AYRI sinyaller: kayıtlı gerçek veriyle
+ * generateSignals çıktısında karıştırılmış (combined) metrik olmamalı; DEX
+ * dengesizlik sinyali kendi başına durmalı.
+ */
+export function runSeparateImbalanceSignalsScenario(params: {
+  token: TokenInfo;
+  timeframe: TimeframeKey;
+  series: IndicatorPoint[];
+  swaps: NormalizedSwapEvent[];
+  transfers: NormalizedTransferEvent[];
+  binanceTrades: BinanceTradeEvent[];
+  wallets: WalletMetricRow[];
+  whaleThresholdTokens: number | null;
+}): ScenarioOutcome {
+  const signals = generateSignals({
+    token: params.token,
+    timeframe: params.timeframe,
+    series: params.series,
+    swaps: params.swaps,
+    transfers: params.transfers,
+    binanceTrades: params.binanceTrades,
+    anomalies: [],
+    wallets: params.wallets,
+    whaleThresholdTokens: params.whaleThresholdTokens,
+  });
+  const blended = signals.filter((s) => 'combinedImbalancePct' in (s.metricsUsed ?? {}));
+  if (blended.length > 0) {
+    return { status: 'FAIL', evidence: `${blended.length} sinyal hâlâ karıştırılmış dengesizlik metriği taşıyor.` };
+  }
+  const dexSig = signals.find((s) => s.id.startsWith('sig-dex-imbalance-'));
+  const bnSig = signals.find((s) => s.id.startsWith('sig-bn-imbalance-'));
+  const divergence = signals.find((s) => s.id.startsWith('sig-cex-dex-divergence-'));
+  if (signals.length === 0) {
+    return { status: 'LIMITED', evidence: 'Kayıtlı pencerede sinyal üretilemedi (veri koşulları karşılanmadı).' };
+  }
+  return {
+    status: 'PASS',
+    evidence: `${signals.length} sinyal üretildi; hiçbirinde combinedImbalancePct yok. Ayrı sinyaller: ${dexSig ? `DEX dengesizliği (${dexSig.state})` : 'DEX dengesizliği (eşik dışı)'}, ${bnSig ? `Binance dengesizliği (${bnSig.state})` : 'Binance dengesizliği (eşik dışı/veri yok)'}, ${divergence ? 'DEX–CEX ayrışması mevcut' : 'ayrışma yok'}.`,
+  };
+}
+
+/**
+ * A9 — sinyal yaşam döngüsü: pencere kapanışı + cooldown + gerçek sona erme.
+ * Kayıtlı veriden üretilen GERÇEK aday sinyallerle lifecycle mantığı doğrulanır.
+ */
+export function runSignalLifecycleScenario(params: {
+  candidates: SignalEventItem[];
+}): ScenarioOutcome {
+  const { candidates } = params;
+  const directional = candidates.filter((s) => s.expiresAt !== undefined && s.windowKey !== undefined);
+  if (directional.length === 0) {
+    return { status: 'LIMITED', evidence: 'Lifecycle testi için geçerli aday sinyal yok.' };
+  }
+  const now = 1_000_000_000_000;
+  const state = new Map<string, { windowKey: string; lastEmitMs: number }>();
+  const c = directional[0];
+  const cooldownMs = 60_000;
+  // 1) İlk emisyon.
+  const r1 = applySignalLifecycle({ candidates: [c], previousActive: [], state, nowMs: now, cooldownMs });
+  if (r1.emitted.length !== 1 || !r1.active.includes(c)) {
+    return { status: 'FAIL', evidence: 'İlk emisyon yapılmadı.' };
+  }
+  // 2) Aynı pencere → tekrar emisyon YOK (pencere kapanışı).
+  const r2 = applySignalLifecycle({ candidates: [c], previousActive: r1.active, state, nowMs: now + 10_000, cooldownMs });
+  if (r2.emitted.length !== 0) {
+    return { status: 'FAIL', evidence: 'Aynı pencerede sinyal yeniden yayına girdi (pencere kapanışı çalışmıyor).' };
+  }
+  // 3) Cooldown dolmadan yeni pencere → YOK.
+  const cNewWindow = { ...c, windowKey: `${c.windowKey}-next` };
+  const r3 = applySignalLifecycle({ candidates: [cNewWindow], previousActive: r2.active, state, nowMs: now + 30_000, cooldownMs });
+  if (r3.emitted.length !== 0) {
+    return { status: 'FAIL', evidence: 'Cooldown dolmadan yeni pencerede emisyon yapıldı.' };
+  }
+  // 4) Cooldown sonrası yeni pencere → yeniden emisyon; aynı id'li eski sinyal
+  //    yenisiyle değiştirilir (aktif=1, pencere kimliği yenilenir).
+  const r4 = applySignalLifecycle({ candidates: [cNewWindow], previousActive: r3.active, state, nowMs: now + 70_000, cooldownMs });
+  if (r4.emitted.length !== 1 || r4.active.length !== 1 || r4.active[0]?.windowKey !== cNewWindow.windowKey) {
+    return { status: 'FAIL', evidence: `Cooldown sonrası emisyon/aktif liste hatalı: emitted=${r4.emitted.length}, active=${r4.active.length}.` };
+  }
+  // 5) Gerçek sona erme: expiresAt geçince aktiften düşer.
+  const r5 = applySignalLifecycle({ candidates: [], previousActive: r4.active, state, nowMs: (cNewWindow.expiresAt ?? 0) + 1, cooldownMs });
+  if (r5.active.length !== 0) {
+    return { status: 'FAIL', evidence: 'expiresAt geçen sinyal aktif listede kaldı.' };
+  }
+  return {
+    status: 'PASS',
+    evidence: `Gerçek aday (${c.id}) ile: ilk emisyon → aynı pencere tekrarı engellendi → cooldown dolmadan yeni pencere engellendi → cooldown sonrası yeni pencere yayına girdi (eski sinyal yenilendi) → expiresAt sonrası aktif=0.`,
+  };
+}
+
+/**
+ * B1+B2 — Sinyal geçmişi + backtest.
+ * Kayıtlı GERÇEK signal_events satırları (gerçek emisyon zamanları ve
+ * girdileriyle) signal_history'ye tohumlanır, sonra kayıtlı gerçek fiyat
+ * mumları üzerinden: (a) PENDING sonuçlar işlenir (geleceğe bakma yok),
+ * (b) runBacktest 5/15/60 dk net getirileri + rastgele giriş kontrolünü üretir.
+ * Tüm blok BEGIN…ROLLBACK içinde; üretim verisi değişmez.
+ */
+export async function runBacktestHistoryScenario(params: {
+  chainId: SupportedChainId;
+  tokenAddress: string;
+  timeframe: TimeframeKey;
+}): Promise<ScenarioOutcome> {
+  const { chainId, tokenAddress } = params;
+  const requestedTimeframe = params.timeframe;
+  const db = getDatabase();
+  const tryTimeframes: TimeframeKey[] = [requestedTimeframe, '1m', '5m', '15m', '1h'];
+  let chosenTimeframe = requestedTimeframe;
+  let recorded: Array<Record<string, unknown>> = [];
+  for (const tf of tryTimeframes) {
+    const rowsTf = db
+      .prepare(
+        `SELECT * FROM signal_events WHERE chain_id = ? AND token_address = ? AND timeframe = ? ORDER BY started_at DESC LIMIT 50`,
+      )
+      .all(chainId, tokenAddress, tf) as Array<Record<string, unknown>>;
+    if (rowsTf.length > 0) {
+      chosenTimeframe = tf;
+      recorded = rowsTf;
+      break;
+    }
+  }
+  if (recorded.length === 0) {
+    return { status: 'LIMITED', evidence: 'Hiçbir zaman dilimi için kayıtlı gerçek sinyal yok; backtest çalıştırılamadı.' };
+  }
+  const timeframe = chosenTimeframe;
+  db.exec('BEGIN');
+  try {
+    const signals: SignalEventItem[] = recorded.map((r) => JSON.parse(String(r.payload_json)) as SignalEventItem);
+    const bucketMs = getTimeframeSeconds(timeframe) * 1000;
+    for (const s of signals) {
+      const windowKey = s.windowKey ?? `${timeframe}-${Math.floor(s.startedAt / bucketMs)}`;
+      const withMeta: SignalEventItem = { ...s, windowKey, expiresAt: s.expiresAt ?? s.startedAt + bucketMs * 3 };
+      saveSignalHistoryBatch(chainId, tokenAddress, [withMeta], s.startedAt);
+    }
+    const processed = await processPendingSignalOutcomes(chainId, tokenAddress, timeframe);
+    const candles = queryIndicatorCandles(chainId, tokenAddress, timeframe);
+    const history = querySignalHistory(chainId, tokenAddress, 500);
+    const directional = history.filter((h) => h.direction === 'LONG' || h.direction === 'SHORT');
+    const report = runBacktest({ timeframe, bucketMs, candles, signals: history });
+    if (directional.length === 0) {
+      return {
+        status: 'LIMITED',
+        evidence: `Kayıtlı sinyaller yönsüz (SIKIŞMA/BELİRSİZ); ${processed} sonuç işlendi ama yönlü backtest örneği yok.`,
+      };
+    }
+    const withTrades = report.horizons.filter((h) => h.tradeCount > 0);
+    if (withTrades.length === 0) {
+      return { status: 'LIMITED', evidence: 'Mum aralığı horizonlar için yetersiz; işlem örneği oluşmadı.' };
+    }
+    const summary = withTrades
+      .map((h) => `${h.horizonMinutes}dk: n=${h.tradeCount}, ort=%${h.avgNetReturnPct}, rastgele=%${h.randomAvgNetReturnPct}`)
+      .join(' | ');
+    return {
+      status: 'PASS',
+      evidence: `Kayıtlı ${directional.length} yönlü sinyal (gerçek emisyon zamanları) + ${candles.length} gerçek mum: ${processed} sonuç işlendi. Net getiri (komisyon+slippage+gas dahil) ve rastgele giriş kontrolü: ${summary}.`,
+    };
+  } finally {
+    db.exec('ROLLBACK');
+  }
+}
+
+/**
+ * B4 — Cüzdan karnesi: kayıtlı gerçek swap'lerin gerçekleşme fiyatı ve sonraki
+ * gerçek mum kapanışlarıyla alım/satım sonrası performans + örneklem sayıları.
+ */
+export function runScorecardScenario(params: {
+  chainId: SupportedChainId;
+  tokenAddress: string;
+  timeframe: TimeframeKey;
+  swaps: NormalizedSwapEvent[];
+}): ScenarioOutcome {
+  const { chainId, tokenAddress, timeframe, swaps } = params;
+  const candles = queryIndicatorCandles(chainId, tokenAddress, timeframe);
+  if (candles.length === 0 || swaps.length === 0) {
+    return { status: 'LIMITED', evidence: 'Kayıtlı mum veya swap yok; karnesi hesaplanamadı.' };
+  }
+  const horizonMinutes = (getTimeframeSeconds(timeframe) / 60) * 3;
+  const scorecards = buildWalletScorecards(swaps, candles, horizonMinutes);
+  if (scorecards.size === 0) {
+    return { status: 'LIMITED', evidence: 'Horizonu dolan fiyathız swap yok; karnesi örneklemi yok.' };
+  }
+  const priced = swaps.filter((s) => s.priceUsd !== null && s.priceUsd > 0).length;
+  const withBoth = Array.from(scorecards.values()).filter((sc) => sc.buySampleCount > 0 && sc.sellSampleCount > 0);
+  const top = Array.from(scorecards.entries())
+    .filter(([, sc]) => sc.buySampleCount + sc.sellSampleCount > 0)
+    .sort((a, b) => b[1].buySampleCount + b[1].sellSampleCount - (a[1].buySampleCount + a[1].sellSampleCount))[0];
+  return {
+    status: 'PASS',
+    evidence: `${scorecards.size} cüzdan için karnesi hesaplandı (${priced} fiyathız swap, horizon=${horizonMinutes}dk, ${candles.length} mum). En çok örneklemli: ${top ? `${top[0].slice(0, 10)}... (alım sonrası ort. %${top[1].avgReturnAfterBuysPct?.toFixed(2)}, n=${top[1].buySampleCount}; satım sonrası ort. %${top[1].avgReturnAfterSellsPct?.toFixed(2)}, n=${top[1].sellSampleCount})` : '—'}. Hem alım hem satım örneklemli cüzdan: ${withBoth.length}.`,
+  };
+}
+
+/**
+ * B5 — Alarm kararı: eşik + cooldown (saf mantık; Telegram gönderimi üretimde
+ * TELEGRAM_BOT_TOKEN/CHAT_ID ile yapılır, sandbox ağ erişimi olmadığından
+ * gönderim test edilemez — karar mantığı gerçek sinyal verisiyle doğrulanır).
+ */
+export function runAlarmDecisionScenario(params: {
+  chainId: SupportedChainId;
+  tokenAddress: string;
+}): ScenarioOutcome {
+  const db = getDatabase();
+  const row = db
+    .prepare(
+      `SELECT payload_json FROM signal_events WHERE chain_id = ? AND token_address = ? ORDER BY started_at DESC LIMIT 1`,
+    )
+    .get(params.chainId, params.tokenAddress) as { payload_json: string } | undefined;
+  if (!row) {
+    return { status: 'LIMITED', evidence: 'Kayıtlı gerçek sinyal yok; alarm kararı test edilemedi.' };
+  }
+  const base = JSON.parse(row.payload_json) as SignalEventItem;
+  const config = { minReliability: 'YÜKSEK' as const, cooldownMs: 300_000 };
+  const now = 2_000_000_000_000;
+  const high: SignalEventItem = { ...base, state: 'ALICI BASKISI', reliability: 'YÜKSEK', id: 'alarm-test-real' };
+  const state = new Map<string, number>();
+  const d1 = decideAlarm(high, state, now, config);
+  state.set(high.id, now);
+  const d2 = decideAlarm(high, state, now + 60_000, config);
+  const d3 = decideAlarm(high, state, now + 400_000, config);
+  const neutral: SignalEventItem = { ...base, state: 'SIKIŞMA', reliability: 'YÜKSEK', id: 'alarm-test-neutral' };
+  const d4 = decideAlarm(neutral, new Map(), now, config);
+  const low: SignalEventItem = { ...high, reliability: 'DÜŞÜK', id: 'alarm-test-low' };
+  const d5 = decideAlarm(low, new Map(), now, config);
+  const ok = d1.send && !d2.send && d3.send && !d4.send && !d5.send;
+  return {
+    status: ok ? 'PASS' : 'FAIL',
+    evidence: `Kayıtlı gerçek sinyal (${base.id}) üzerinden: eşik+cooldown dolmuş→GÖNDER (${d1.reason}) · cooldown içinde→ENGEL (${d2.reason}) · cooldown sonrası→GÖNDER (${d3.reason}) · yönsüz→ENGEL (${d4.reason}) · düşük güvenilirlik→ENGEL (${d5.reason}).`,
+  };
+}
+
+/**
+ * B6 — Veri kalite kapısı: kayıtlı gerçek token'ın fiyat yaşı ve eksik blok
+ * girdileriyle kapı davranışı (blokla + gerekçe göster; temiz girdide geç).
+ */
+export function runDataQualityGateScenario(params: {
+  token: TokenInfo;
+  swaps: NormalizedSwapEvent[];
+}): ScenarioOutcome {
+  const { token, swaps } = params;
+  const now = Date.now();
+  const recordedAge = token.priceUpdatedAt !== null ? now - token.priceUpdatedAt : null;
+  const stale = evaluateDataQualityGate({
+    missingBlockCount: 0,
+    windowSwapCount: swaps.length,
+    unknownSwapCount: swaps.filter((s) => s.side === 'UNKNOWN').length,
+    priceUpdatedAt: token.priceUpdatedAt,
+    nowMs: now,
+  });
+  const fresh = evaluateDataQualityGate({
+    missingBlockCount: 0,
+    windowSwapCount: swaps.length,
+    unknownSwapCount: 0,
+    priceUpdatedAt: now - 1000,
+    nowMs: now,
+  });
+  const missing = evaluateDataQualityGate({
+    missingBlockCount: 12,
+    windowSwapCount: swaps.length,
+    unknownSwapCount: 0,
+    priceUpdatedAt: now - 1000,
+    nowMs: now,
+  });
+  const ok =
+    stale.blocked === (recordedAge === null || recordedAge > stale.limits.maxPriceAgeMs) &&
+    !fresh.blocked &&
+    missing.blocked &&
+    missing.reasons.some((r) => r.includes('Eksik blok'));
+  return {
+    status: ok ? 'PASS' : 'FAIL',
+    evidence: `Kayıtlı token fiyat yaşı=${recordedAge === null ? 'null' : `${Math.round(recordedAge / 1000)}sn`} → ${stale.blocked ? `BLOKLU (${stale.reasons[0]})` : 'geçti'} · temiz girdi → ${fresh.blocked ? 'HATALI BLOK' : 'geçti'} · 12 eksik blok → BLOKLU (${missing.reasons[0]}).`,
   };
 }

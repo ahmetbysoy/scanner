@@ -1,4 +1,4 @@
-import type { ChainConfig, ProviderComparisonItem, SupportedChainId, TokenPreset } from '../src/types/wfi.ts';
+import type { ChainConfig, ProviderComparisonItem, SupportedChainId } from '../src/types/wfi.ts';
 
 export const EVENT_TOPICS = {
   ERC20_TRANSFER: '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
@@ -126,39 +126,6 @@ export function getChainConfigs(): Record<SupportedChainId, ChainConfig> {
       },
     },
   };
-}
-
-export function getVerifiedPresets(): TokenPreset[] {
-  return [
-    {
-      chainId: 56,
-      label: 'CAKE (PancakeSwap Token · BSC)',
-      address: '0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82',
-      binanceSymbol: 'CAKEUSDT',
-      note: 'Yüksek DEX + Binance Spot hacmi, canlı swap/transfer testi için uygun.',
-    },
-    {
-      chainId: 56,
-      label: 'WBNB (Wrapped BNB · BSC)',
-      address: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c',
-      binanceSymbol: 'BNBUSDT',
-      note: 'BSC ana likidite varlığı; yoğun gerçek zamanlı akış.',
-    },
-    {
-      chainId: 1,
-      label: 'UNI (Uniswap · Ethereum)',
-      address: '0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984',
-      binanceSymbol: 'UNIUSDT',
-      note: 'Ethereum ERC20 + Uniswap V2/V3 + Binance Spot.',
-    },
-    {
-      chainId: 1,
-      label: 'LINK (Chainlink · Ethereum)',
-      address: '0x514910771AF9Ca656af840dff83E8264EcF986CA',
-      binanceSymbol: 'LINKUSDT',
-      note: 'Ethereum yüksek likidite ERC20 token.',
-    },
-  ];
 }
 
 export function getProviderComparisons(): ProviderComparisonItem[] {

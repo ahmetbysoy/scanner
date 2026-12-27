@@ -147,6 +147,9 @@ export function buildIndicatorSeries(params: {
     let hasWhaleEvent = false;
     let smartMoneyNetFlow = 0;
     let hasSmartEvent = false;
+    // A7 — walletAccumulation/Distribution cüzdan başına NET swap akışından
+    // hesaplanır (brüt DEX alım/satım hacminin kopyası değildir).
+    const walletNetSwap = new Map<string, number>();
     let walletAccumulation = 0;
     let walletDistribution = 0;
     let newWalletInflow = 0;
@@ -169,9 +172,14 @@ export function buildIndicatorSeries(params: {
         largeTxCount += 1;
       }
 
+      // A7 — cüzdan bazlı net akış (yön cüzdanın perspektifinden).
+      if (amt > 0 && !poolSet.has(s.walletAddress) && !cfg.knownRouters[s.walletAddress]) {
+        const prev = walletNetSwap.get(s.walletAddress) ?? 0;
+        walletNetSwap.set(s.walletAddress, prev + (s.side === 'BUY' ? amt : -amt));
+      }
+
       if (s.side === 'BUY') {
         dexBuyVolume += amt;
-        walletAccumulation += amt;
         if (whaleSet.has(s.walletAddress)) {
           whaleNetFlow += amt;
           hasWhaleEvent = true;
@@ -185,7 +193,6 @@ export function buildIndicatorSeries(params: {
         }
       } else if (s.side === 'SELL') {
         dexSellVolume += amt;
-        walletDistribution += amt;
         if (whaleSet.has(s.walletAddress)) {
           whaleNetFlow -= amt;
           hasWhaleEvent = true;
@@ -194,6 +201,13 @@ export function buildIndicatorSeries(params: {
           smartMoneyNetFlow -= amt;
           hasSmartEvent = true;
         }
+      }
+    }
+    for (const net of walletNetSwap.values()) {
+      if (net > 0) {
+        walletAccumulation += net;
+      } else if (net < 0) {
+        walletDistribution += -net;
       }
     }
 
@@ -221,13 +235,9 @@ export function buildIndicatorSeries(params: {
       if (newWalletSet.has(t.toAddress) && !poolSet.has(t.toAddress)) {
         newWalletInflow += amt;
       }
-      if (whaleSet.has(t.toAddress) && !whaleSet.has(t.fromAddress)) {
-        whaleNetFlow += amt;
-        hasWhaleEvent = true;
-      } else if (whaleSet.has(t.fromAddress) && !whaleSet.has(t.toAddress)) {
-        whaleNetFlow -= amt;
-        hasWhaleEvent = true;
-      }
+      // A5 — whaleNetFlow yalnızca DEX swap'lerinden hesaplanır; düz transferler
+      // (exchangeInflow/Outflow, newWalletInflow metriklerinde ayrı tutulur)
+      // whale akışına eklenmez.
     }
 
     if (hasWhaleEvent) {

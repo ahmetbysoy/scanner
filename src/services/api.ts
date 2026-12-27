@@ -5,7 +5,6 @@ import type {
   SupportedChainId,
   TestResultItem,
   TimeframeKey,
-  TokenPreset,
   TrackerSnapshot,
   WalletHistoryResponse,
   WalletMetricRow,
@@ -20,7 +19,6 @@ export interface MetaResponse {
     nativeSymbol: string;
     explorerUrl: string;
   }>;
-  presets: TokenPreset[];
   providers: ProviderComparisonItem[];
   etherscanKeyConfigured: boolean;
 }

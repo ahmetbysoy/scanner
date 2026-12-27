@@ -86,6 +86,11 @@ import { detectAnomalies, generateSignals } from './signals.ts';
 import { runConfirmationSweep } from './confirmations.ts';
 import { resolveResumeFromBlock } from './resume.ts';
 import { runReorgScenario, runWhaleDetectionScenario } from './testScenarios.ts';
+import { applySignalLifecycle, type SignalEmissionState } from './signalLifecycle.ts';
+import { processPendingSignalOutcomes, saveSignalHistoryBatch } from './signalHistory.ts';
+import { AlarmNotifier } from './alarms.ts';
+import { evaluateDataQualityGate } from './dataQuality.ts';
+import { buildWalletScorecards } from './scorecard.ts';
 import {
   derivePoolQuoteInfo,
   isStablecoinQuote,
@@ -133,6 +138,13 @@ export class WfiTracker {
   private selectionSeq = 0;
   private confirmationSweepInFlight = false;
   private lastConfirmationSweepHead: number | null = null;
+  private signalEmissionState: SignalEmissionState = new Map();
+  private dataQualityGate: { blocked: boolean; reasons: string[]; evaluatedAt: number } = {
+    blocked: false,
+    reasons: [],
+    evaluatedAt: 0,
+  };
+  private alarms = new AlarmNotifier();
 
   constructor() {
     getDatabase();
@@ -312,6 +324,7 @@ export class WfiTracker {
       binanceDepth: this.binance.getDepth(),
       signals: this.signals,
       anomalies: this.anomalies,
+      dataQualityGate: this.dataQualityGate,
       sources: this.getAllSourcesHealth(),
       ingestion: {
         lastProcessedBlock: this.lastProcessedBlock,
@@ -356,6 +369,10 @@ export class WfiTracker {
       : queryRelationships(this.activeToken.chainId, this.activeToken.address);
   }
 
+  public getTimeframe(): TimeframeKey {
+    return this.timeframe;
+  }
+
   public getActiveToken(): TokenInfo | null {
     return this.activeToken;
   }
@@ -397,6 +414,8 @@ export class WfiTracker {
     this.relationships = [];
     this.anomalies = [];
     this.signals = [];
+    this.signalEmissionState.clear();
+    this.dataQualityGate = { blocked: false, reasons: [], evaluatedAt: 0 };
     this.pools = [];
     this.poolsByAddress.clear();
     this.knownPoolSet.clear();
@@ -1663,7 +1682,43 @@ export class WfiTracker {
     });
     saveIndicatorSeries(this.activeToken.chainId, this.activeToken.address, this.timeframe, series);
 
-    this.signals = generateSignals({
+    // B4 — cüzdan karnesi: kayıtlı gerçek işlem fiyatı + sonraki mum kapanışları.
+    const scorecardCandles: Array<{ timestamp: number; close: number }> = [];
+    for (const p of series) {
+      if (p.close !== null && p.close > 0) {
+        scorecardCandles.push({ timestamp: p.timestamp, close: p.close });
+      }
+    }
+    const scorecards = buildWalletScorecards(
+      swaps,
+      scorecardCandles,
+      getTimeframeSeconds(this.timeframe) / 60 * 3,
+    );
+    for (const w of this.walletRows) {
+      const sc = scorecards.get(w.address);
+      if (sc) {
+        w.scorecard = sc;
+      }
+    }
+
+    // B6 — veri kalite kapısı: eksik blok / UNKNOWN oranı / bayat fiyat aşılırsa
+    // yeni sinyal üretilmez, gerekçe snapshot'ta gösterilir.
+    const nowMs = Date.now();
+    this.dataQualityGate = evaluateDataQualityGate({
+      missingBlockCount: this.getMissedBlockCount(),
+      windowSwapCount: swaps.length,
+      unknownSwapCount: swaps.filter((s) => s.side === 'UNKNOWN').length,
+      priceUpdatedAt: this.activeToken.priceUpdatedAt,
+      nowMs,
+    });
+
+    if (this.dataQualityGate.blocked) {
+      // Sinyal üretimi durduruldu; halen aktif (expiresAt'i geçmemiş) sinyaller kalır.
+      saveSignalsAndAnomalies(this.activeToken.chainId, this.activeToken.address, this.timeframe, this.signals, this.anomalies);
+      return;
+    }
+
+    const candidates = generateSignals({
       token: this.activeToken,
       timeframe: this.timeframe,
       series,
@@ -1674,6 +1729,26 @@ export class WfiTracker {
       wallets: this.walletRows,
       whaleThresholdTokens: this.whaleThresholdTokens,
     });
+    // A9 — pencere kapanışı + cooldown + gerçek sona erme: adaylar yalnız yeni
+    // KAPANMIŞ pencerede ve cooldown sonrası yayına girer; aktif sinyaller
+    // expiresAt'e kadar yaşar, sonra düşer.
+    const bucketMs = getTimeframeSeconds(this.timeframe) * 1000;
+    const lifecycle = applySignalLifecycle({
+      candidates,
+      previousActive: this.signals,
+      state: this.signalEmissionState,
+      nowMs,
+      cooldownMs: bucketMs * 2,
+    });
+    this.signals = lifecycle.active;
+    if (lifecycle.emitted.length > 0) {
+      // B2 — her emisyonu o anki girdileriyle geçmişe kaydet.
+      saveSignalHistoryBatch(this.activeToken.chainId, this.activeToken.address, lifecycle.emitted, nowMs);
+      // B5 — alarm değerlendirmesi (eşik + cooldown Telegram bildirimi).
+      void this.alarms.notifyEmittedSignals(this.activeToken, lifecycle.emitted, nowMs);
+      // B1/B2 — süresi dolan ufukların sonucunu işle.
+      void processPendingSignalOutcomes(this.activeToken.chainId, this.activeToken.address, this.timeframe);
+    }
     saveSignalsAndAnomalies(this.activeToken.chainId, this.activeToken.address, this.timeframe, this.signals, this.anomalies);
   }
 

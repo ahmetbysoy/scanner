@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:offline": "tsx scripts/verifyOfflineTests.ts"
+    "test:offline": "tsx scripts/verifyOfflineTests.ts",
+    "test:http": "tsx scripts/verifyHttp.ts",
+    "replay": "tsx scripts/replay.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

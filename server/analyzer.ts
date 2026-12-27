@@ -339,20 +339,16 @@ export function analyzeWallets(
       reasons.push(`Kamuya açık borsa etiketi eşleşti (${label}).`);
     }
 
-    const isInfra = entityType === 'DEX_ROUTER' || entityType === 'LIQUIDITY_POOL' || entityType === 'BRIDGE';
+    const isInfra =
+      entityType === 'DEX_ROUTER' ||
+      entityType === 'LIQUIDITY_POOL' ||
+      entityType === 'BRIDGE' ||
+      entityType === 'EXCHANGE' ||
+      entityType === 'SMART_CONTRACT';
     if (!isInfra) {
       const totalActivity = acc.buyVolume + acc.sellVolume + acc.totalInflow + acc.totalOutflow;
-      const isWhaleVolume =
-        whaleThresholdTokens !== null &&
-        ((maxTxSize !== null && maxTxSize >= whaleThresholdTokens) ||
-          (currentBalance !== null && currentBalance >= whaleThresholdTokens * 5));
-
-      if (isWhaleVolume) {
-        categories.push('WHALE');
-        reasons.push(
-          `Dinamik eşik (${whaleThresholdTokens?.toFixed(2)} ${token.symbol}) üzerinde işlem veya doğrulanmış bakiye gözlendi (kişi/fon kimliği doğrulanmamıştır).`,
-        );
-      }
+      // A6 — WHALE etiketi tek büyük işlemle VERİLMEZ; pencere başı bakiyesine
+      // göre en yüksek %10 dilimi fonksiyonun sonunda atanır (bkz. aşağı).
 
       if (acc.buyCount >= 1 && acc.sellCount === 0 && acc.firstSeenAt <= earlyCutoffTs && globalLastTs > globalFirstTs) {
         categories.push('EARLY_BUYER');
@@ -455,6 +451,32 @@ export function analyzeWallets(
       dataReliability,
       updatedAt: now,
     });
+  }
+
+  // A6 — WHALE: pencere başı bakiyesine göre en yüksek %10.
+  // Pencere başı bakiye = doğrulanmış güncel bakiye − izlenen penceredeki net akış
+  // (kayıtlı gerçek veriden geri çıkarım). Borsa (EXCHANGE), kontrat (SMART_CONTRACT)
+  // ve altyapı adresleri (router/havuz/köprü) elenir.
+  const whaleCandidates = rows
+    .map((r) => ({ row: r, windowStartBalance: r.currentBalance !== null ? r.currentBalance - r.netFlow : null }))
+    .filter(
+      (c) =>
+        c.windowStartBalance !== null &&
+        c.windowStartBalance > 0 &&
+        c.row.entityType !== 'EXCHANGE' &&
+        c.row.entityType !== 'SMART_CONTRACT' &&
+        c.row.entityType !== 'DEX_ROUTER' &&
+        c.row.entityType !== 'LIQUIDITY_POOL' &&
+        c.row.entityType !== 'BRIDGE',
+    )
+    .sort((a, b) => (b.windowStartBalance ?? 0) - (a.windowStartBalance ?? 0));
+  const whaleCount = Math.ceil(whaleCandidates.length * 0.1);
+  for (let i = 0; i < whaleCount; i++) {
+    const c = whaleCandidates[i];
+    c.row.categories.push('WHALE');
+    c.row.classificationReasons.push(
+      `Pencere başı bakiyesi (${(c.windowStartBalance ?? 0).toFixed(2)} ${token.symbol}) gözlemlenen ${whaleCandidates.length} kullanıcı cüzdanı arasında en yüksek %10 içinde (#${i + 1}/${whaleCandidates.length}); borsa/kontrat/altyapı adresleri elendi (kimlik doğrulaması yapılmamıştır).`,
+    );
   }
 
   return rows.sort((a, b) => (b.buyVolume + b.sellVolume + Math.abs(b.netFlow)) - (a.buyVolume + a.sellVolume + Math.abs(a.netFlow)));
