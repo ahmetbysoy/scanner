@@ -1,0 +1,6 @@
+{
+  "name": "Wallet Flow Intelligence (WFI)",
+  "description": "Gerçek zamanlı BNB Smart Chain, Ethereum ve Binance Spot cüzdan hareketleri, DEX akış analizi ve piyasa davranış indikatörü.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
