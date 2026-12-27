@@ -228,6 +228,7 @@ function initializeSchema(db: DatabaseSync): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       chain_id INTEGER NOT NULL,
       block_number INTEGER NOT NULL,
+      block_hash TEXT,
       tx_hash TEXT NOT NULL,
       tx_index INTEGER NOT NULL DEFAULT 0,
       log_index INTEGER NOT NULL,
@@ -248,6 +249,7 @@ function initializeSchema(db: DatabaseSync): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       chain_id INTEGER NOT NULL,
       block_number INTEGER NOT NULL,
+      block_hash TEXT,
       tx_hash TEXT NOT NULL,
       tx_index INTEGER NOT NULL DEFAULT 0,
       log_index INTEGER NOT NULL,
@@ -421,6 +423,22 @@ function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_anomalies_token_ts ON anomalies (chain_id, token_address, timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_signals_token_ts ON signal_events (chain_id, token_address, started_at DESC);
   `);
+  migrateSchema(db);
+}
+
+/**
+ * Mevcut veritabanlarına yeni kolonlar ekler (idempotent).
+ * Örn. block_hash: A3 — N blok sonrası blockHash kontrolü için gerekli.
+ */
+function migrateSchema(db: DatabaseSync): void {
+  const ensureColumn = (table: string, column: string, ddlType: string): void => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (cols.length > 0 && !cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddlType}`);
+    }
+  };
+  ensureColumn('swaps', 'block_hash', 'TEXT');
+  ensureColumn('token_transfers', 'block_hash', 'TEXT');
 }
 
 function seedChains(db: DatabaseSync): void {
@@ -575,12 +593,13 @@ export function insertTransferEvent(ev: NormalizedTransferEvent): boolean {
   const db = getDatabase();
   const result = db.prepare(`
     INSERT INTO token_transfers (
-      chain_id, block_number, tx_hash, tx_index, log_index, token_address,
+      chain_id, block_number, block_hash, tx_hash, tx_index, log_index, token_address,
       from_address, to_address, initiator_address, amount, usd_value,
       timestamp, source, is_swap_related, confirmation_status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(chain_id, tx_hash, log_index) DO UPDATE SET
       block_number = excluded.block_number,
+      block_hash = COALESCE(excluded.block_hash, token_transfers.block_hash),
       tx_index = excluded.tx_index,
       token_address = excluded.token_address,
       from_address = excluded.from_address,
@@ -606,6 +625,7 @@ export function insertTransferEvent(ev: NormalizedTransferEvent): boolean {
   `).run(
     ev.chainId,
     ev.blockNumber,
+    ev.blockHash ?? null,
     ev.txHash,
     ev.txIndex,
     ev.logIndex,
@@ -627,13 +647,14 @@ export function insertSwapEvent(ev: NormalizedSwapEvent): boolean {
   const db = getDatabase();
   const result = db.prepare(`
     INSERT INTO swaps (
-      chain_id, block_number, tx_hash, tx_index, log_index, pool_address,
+      chain_id, block_number, block_hash, tx_hash, tx_index, log_index, pool_address,
       token_address, wallet_address, sender_address, side, token_amount,
       quote_amount, quote_symbol, usd_value, price_usd, timestamp,
       source, confirmation_status, classification_note
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(chain_id, tx_hash, log_index) DO UPDATE SET
       block_number = excluded.block_number,
+      block_hash = COALESCE(excluded.block_hash, swaps.block_hash),
       tx_index = excluded.tx_index,
       pool_address = excluded.pool_address,
       token_address = excluded.token_address,
@@ -663,6 +684,7 @@ export function insertSwapEvent(ev: NormalizedSwapEvent): boolean {
   `).run(
     ev.chainId,
     ev.blockNumber,
+    ev.blockHash ?? null,
     ev.txHash,
     ev.txIndex,
     ev.logIndex,
@@ -693,6 +715,77 @@ export function markBlockReorged(chainId: SupportedChainId, blockNumber: number)
     .prepare(`UPDATE token_transfers SET confirmation_status = 'REORGED' WHERE chain_id = ? AND block_number = ? AND confirmation_status != 'REORGED'`)
     .run(chainId, blockNumber);
   return Number(r1.changes) + Number(r2.changes);
+}
+
+/**
+ * A3 — N blok derinliğine ulaşmış, block_hash'i kayıtlı LIVE_UNCONFIRMED
+ * satırların bloklarını (blok numarası + satır sayısıyla) döndürür.
+ */
+export function queryUnconfirmedSweepBlocks(
+  chainId: SupportedChainId,
+  maxBlockNumber: number,
+  limit = 200,
+): Array<{ blockNumber: number; rowCount: number }> {
+  const db = getDatabase();
+  const byBlock = new Map<number, number>();
+  for (const table of ['swaps', 'token_transfers'] as const) {
+    const rows = db
+      .prepare(
+        `SELECT block_number, COUNT(*) AS cnt FROM ${table}
+         WHERE chain_id = ? AND confirmation_status = 'LIVE_UNCONFIRMED'
+           AND block_hash IS NOT NULL AND block_number <= ?
+         GROUP BY block_number`,
+      )
+      .all(chainId, maxBlockNumber) as Array<{ block_number: number; cnt: number }>;
+    for (const r of rows) {
+      byBlock.set(Number(r.block_number), (byBlock.get(Number(r.block_number)) ?? 0) + Number(r.cnt));
+    }
+  }
+  return Array.from(byBlock.entries())
+    .map(([blockNumber, rowCount]) => ({ blockNumber, rowCount }))
+    .sort((a, b) => a.blockNumber - b.blockNumber)
+    .slice(0, limit);
+}
+
+/** A3 — Bloktaki LIVE_UNCONFIRMED satırların distinct block_hash değerleri. */
+export function getUnconfirmedBlockHashes(chainId: SupportedChainId, blockNumber: number): string[] {
+  const db = getDatabase();
+  const hashes = new Set<string>();
+  for (const table of ['swaps', 'token_transfers'] as const) {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT block_hash FROM ${table}
+         WHERE chain_id = ? AND block_number = ? AND confirmation_status = 'LIVE_UNCONFIRMED'
+           AND block_hash IS NOT NULL`,
+      )
+      .all(chainId, blockNumber) as Array<{ block_hash: string }>;
+    for (const r of rows) {
+      hashes.add(String(r.block_hash).toLowerCase());
+    }
+  }
+  return Array.from(hashes);
+}
+
+/** A3 — Kanonik blockHash ile eşleşen LIVE_UNCONFIRMED satırları CONFIRMED yapar. */
+export function confirmUnconfirmedRowsByHash(
+  chainId: SupportedChainId,
+  blockNumber: number,
+  canonicalBlockHash: string,
+): number {
+  const db = getDatabase();
+  const canonical = canonicalBlockHash.toLowerCase();
+  let changed = 0;
+  for (const table of ['swaps', 'token_transfers'] as const) {
+    const r = db
+      .prepare(
+        `UPDATE ${table} SET confirmation_status = 'CONFIRMED'
+         WHERE chain_id = ? AND block_number = ? AND confirmation_status = 'LIVE_UNCONFIRMED'
+           AND LOWER(block_hash) = ?`,
+      )
+      .run(chainId, blockNumber, canonical);
+    changed += Number(r.changes);
+  }
+  return changed;
 }
 
 export function upsertTransaction(
@@ -1286,6 +1379,7 @@ export function querySwaps(chainId: SupportedChainId, tokenAddress: string, limi
   return rows.map((r) => ({
     chainId: Number(r.chain_id) as SupportedChainId,
     blockNumber: Number(r.block_number),
+    blockHash: r.block_hash === null || r.block_hash === undefined ? null : String(r.block_hash),
     txHash: String(r.tx_hash),
     txIndex: Number(r.tx_index),
     logIndex: Number(r.log_index),
@@ -1314,6 +1408,7 @@ export function queryTransfers(chainId: SupportedChainId, tokenAddress: string, 
   return rows.map((r) => ({
     chainId: Number(r.chain_id) as SupportedChainId,
     blockNumber: Number(r.block_number),
+    blockHash: r.block_hash === null || r.block_hash === undefined ? null : String(r.block_hash),
     txHash: String(r.tx_hash),
     txIndex: Number(r.tx_index),
     logIndex: Number(r.log_index),

@@ -44,6 +44,8 @@ export interface ChainConfig {
   dexScreenerChain: string;
   explorerUrl: string;
   blockTimeSec: number;
+  /** N blok sonrası blockHash kontrolüyle LIVE_UNCONFIRMED → CONFIRMED/REORGED geçişi. */
+  finalityBlocks: number;
   rpcUrls: string[];
   wssUrls: string[];
   wrappedNativeAddress: string;
@@ -103,6 +105,8 @@ export interface PoolInfo {
 export interface NormalizedSwapEvent {
   chainId: SupportedChainId;
   blockNumber: number;
+  /** Olayın ilk gözlendiği blok hash'i (reorg doğrulaması için). */
+  blockHash?: string | null;
   txHash: string;
   txIndex: number;
   logIndex: number;
@@ -125,6 +129,8 @@ export interface NormalizedSwapEvent {
 export interface NormalizedTransferEvent {
   chainId: SupportedChainId;
   blockNumber: number;
+  /** Olayın ilk gözlendiği blok hash'i (reorg doğrulaması için). */
+  blockHash?: string | null;
   txHash: string;
   txIndex: number;
   logIndex: number;

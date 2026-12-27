@@ -29,6 +29,7 @@ export function getChainConfigs(): Record<SupportedChainId, ChainConfig> {
       dexScreenerChain: 'bsc',
       explorerUrl: 'https://bscscan.com',
       blockTimeSec: 3,
+      finalityBlocks: 15,
       rpcUrls: [
         ...(bscCustomRpc ? [bscCustomRpc] : []),
         'https://bsc-rpc.publicnode.com',
@@ -78,6 +79,7 @@ export function getChainConfigs(): Record<SupportedChainId, ChainConfig> {
       dexScreenerChain: 'ethereum',
       explorerUrl: 'https://etherscan.io',
       blockTimeSec: 12,
+      finalityBlocks: 12,
       rpcUrls: [
         ...(ethCustomRpc ? [ethCustomRpc] : []),
         'https://ethereum-rpc.publicnode.com',
