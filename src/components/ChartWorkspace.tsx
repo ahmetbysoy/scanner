@@ -174,7 +174,7 @@ export function ChartWorkspace({
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-slate-800/80 bg-[#0d121d] px-3.5 py-2 md:px-5 md:py-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[13px]">
           <span className="font-semibold text-slate-100">
-            {token ? token.symbol : 'Yükleniyor...'}
+            {token ? token.symbol : 'Token Seçilmedi'}
           </span>
           {token && (
             <>

@@ -42,9 +42,18 @@ async function bootstrap(): Promise<void> {
   app.use(createApiRouter(tracker));
 
   const isProd = process.env.NODE_ENV === 'production';
+  // A11 — varsayılan 127.0.0.1 (yalnız yerel); dış erişim için HOST env ile
+  // 0.0.0.0 açıkça istenir.
+  const host = (process.env.HOST ?? '127.0.0.1').trim();
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        // HOST=0.0.0.0 ile dışa açıldığında (örn. proxy/preview arkası) vite'ın
+        // host kontrolü gevşetilir; yerel 127.0.0.1 kullanımında koruma aktif kalır.
+        allowedHosts: host === '0.0.0.0' ? true : undefined,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -57,10 +66,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const port = Number(process.env.PORT ?? 3000);
-  // A11 — varsayılan 127.0.0.1 (yalnız yerel); dış erişim için HOST env ile
-  // 0.0.0.0 açıkça istenir. A12 — açılışta sabit token YÜKLENMEZ; adresi
-  // kullanıcı girer (TokenSelectorModal).
-  const host = (process.env.HOST ?? '127.0.0.1').trim();
+  // A12 — açılışta sabit token YÜKLENMEZ; adresi kullanıcı girer (TokenSelectorModal).
   server.listen(port, host, () => {
     console.log(`[WFI] Server listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
   });
