@@ -163,6 +163,33 @@ export function createApiRouter(tracker: WfiTracker): express.Router {
     }
   });
 
+  router.post('/api/scan/retry-gaps', async (_req: Request, res: Response) => {
+    try {
+      const snapshot = await tracker.retryMissedRanges();
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Eksik blokları yeniden deneme hatası.' });
+    }
+  });
+
+  router.post('/api/scan/repair-initiators', async (_req: Request, res: Response) => {
+    try {
+      const snapshot = await tracker.repairSwapInitiators();
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'tx.from onarım hatası.' });
+    }
+  });
+
+  router.post('/api/scan/repair-prices', async (_req: Request, res: Response) => {
+    try {
+      const snapshot = await tracker.repairSwapPrices();
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Tarihsel fiyat onarım hatası.' });
+    }
+  });
+
   router.get('/api/wallets', (req: Request, res: Response) => {
     const category = typeof req.query.category === 'string' ? req.query.category.trim().toUpperCase() : null;
     const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 64) : null;

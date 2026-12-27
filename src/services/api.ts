@@ -106,6 +106,33 @@ export async function scanEarlierHistoryApi(): Promise<TrackerSnapshot> {
   return data;
 }
 
+export async function retryMissedRangesApi(): Promise<TrackerSnapshot> {
+  const res = await fetch('/api/scan/retry-gaps', { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error ?? 'Eksik blokları yeniden deneme başarısız.');
+  }
+  return data;
+}
+
+export async function repairSwapInitiatorsApi(): Promise<TrackerSnapshot> {
+  const res = await fetch('/api/scan/repair-initiators', { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error ?? 'Eksik tx.from adreslerini onarma başarısız.');
+  }
+  return data;
+}
+
+export async function repairSwapPricesApi(): Promise<TrackerSnapshot> {
+  const res = await fetch('/api/scan/repair-prices', { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error ?? 'Eski swap fiyatlarını onarma başarısız.');
+  }
+  return data;
+}
+
 export async function fetchWalletsPage(params: {
   category: string;
   search: string;

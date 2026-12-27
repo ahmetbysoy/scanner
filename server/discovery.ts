@@ -26,6 +26,8 @@ import {
   readTokenMetadataOnChain,
   type RawRpcLog,
 } from './rpc.ts';
+import type { OhlcvCandle } from './external.ts';
+import { matchOhlcvPriceAtTimestamp, resolveSwapExecutionPrice } from './pricing.ts';
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const quoteDecimalsCache = new Map<string, number>();
@@ -159,6 +161,7 @@ export async function decodeRawLogToEvents(
   confirmationStatus: 'CONFIRMED' | 'LIVE_UNCONFIRMED',
   resolveTxInitiator: boolean,
   fallbackTimestampMs?: number,
+  pricingContext?: { ohlcv?: OhlcvCandle[]; ohlcvMaxDeltaMs?: number; isLiveEvent?: boolean },
 ): Promise<{
   transfer: NormalizedTransferEvent | null;
   swap: NormalizedSwapEvent | null;
@@ -192,7 +195,17 @@ export async function decodeRawLogToEvents(
       return { transfer: null, swap: null, initiatorResolved };
     }
     const amount = scaleTokenAmount(decoded.amountRaw, token.decimals);
-    const usdValue = token.priceUsd !== null ? amount * token.priceUsd : null;
+    let transferUsd: number | null = null;
+    if (pricingContext?.isLiveEvent && token.priceUsd !== null) {
+      transferUsd = amount * token.priceUsd;
+    } else if (pricingContext?.ohlcv && pricingContext.ohlcv.length > 0) {
+      const matched = matchOhlcvPriceAtTimestamp(
+        pricingContext.ohlcv,
+        timestamp,
+        pricingContext.ohlcvMaxDeltaMs ?? 5 * 60_000,
+      );
+      transferUsd = matched ? amount * matched.priceUsd : null;
+    }
     const isSwapRelated =
       swapTxSet.has(txHash) || knownPoolSet.has(decoded.from) || knownPoolSet.has(decoded.to);
 
@@ -208,7 +221,7 @@ export async function decodeRawLogToEvents(
         toAddress: decoded.to,
         initiatorAddress,
         amount,
-        usdValue,
+        usdValue: transferUsd,
         timestamp,
         source,
         isSwapRelated,
@@ -328,15 +341,33 @@ export async function decodeRawLogToEvents(
     let walletAddress = recipientAddress;
     if (initiatorAddress) {
       walletAddress = initiatorAddress;
-      if (cfg.knownRouters[recipientAddress] || cfg.knownRouters[senderAddress]) {
+      if (
+        cfg.knownRouters[recipientAddress] ||
+        cfg.knownRouters[senderAddress] ||
+        recipientAddress !== initiatorAddress
+      ) {
         classificationNote += ' Ekonomik kullanıcı adayı tx.from üzerinden alındı (router/aggregator katmanı olabilir).';
       }
     } else if (cfg.knownRouters[recipientAddress] || knownPoolSet.has(recipientAddress)) {
       classificationNote += ' tx.from çözümlenemedi; router/havuz adresi gösteriliyor.';
+    } else {
+      classificationNote += ' tx.from çözümlenemedi; kontrat/alıcı adresi geçici olarak gösteriliyor.';
     }
 
-    const usdValue =
-      tokenAmount !== null && token.priceUsd !== null ? tokenAmount * token.priceUsd : null;
+    const resolvedPrice = resolveSwapExecutionPrice({
+      chainId,
+      token,
+      pool,
+      tokenAmount,
+      quoteAmount,
+      quoteSymbol: pool.quoteSymbol ?? null,
+      quoteAddress: quoteAddr,
+      timestampMs: timestamp,
+      ohlcv: pricingContext?.ohlcv,
+      ohlcvMaxDeltaMs: pricingContext?.ohlcvMaxDeltaMs,
+      isLiveEvent: pricingContext?.isLiveEvent ?? confirmationStatus === 'LIVE_UNCONFIRMED',
+    });
+    classificationNote = `${classificationNote} ${resolvedPrice.priceSourceNote}`.trim();
 
     swapTxSet.add(txHash);
     return {
@@ -355,8 +386,8 @@ export async function decodeRawLogToEvents(
         tokenAmount,
         quoteAmount,
         quoteSymbol: pool.quoteSymbol ?? null,
-        usdValue,
-        priceUsd: token.priceUsd,
+        usdValue: resolvedPrice.usdValue,
+        priceUsd: resolvedPrice.priceUsd,
         timestamp,
         source,
         confirmationStatus,

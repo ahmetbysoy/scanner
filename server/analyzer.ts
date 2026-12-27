@@ -111,6 +111,8 @@ interface WalletAccumulator {
   realizedPnlUsd: number;
   hasRealizedPnl: boolean;
   hasCostBasis: boolean;
+  unpricedBuyCount: number;
+  unpricedSellCount: number;
   hasTransferOnlyEvents: boolean;
 }
 
@@ -154,6 +156,8 @@ export function analyzeWallets(
         realizedPnlUsd: 0,
         hasRealizedPnl: false,
         hasCostBasis: false,
+        unpricedBuyCount: 0,
+        unpricedSellCount: 0,
         hasTransferOnlyEvents: false,
       };
       accMap.set(clean, acc);
@@ -193,13 +197,15 @@ export function analyzeWallets(
         acc.buyVolumeUsdSum += s.usdValue;
         acc.hasBuyUsd = true;
       }
-      if (s.priceUsd !== null && amt > 0) {
+      if (s.priceUsd !== null && Number.isFinite(s.priceUsd) && s.priceUsd > 0 && amt > 0) {
         acc.fifoLots.push({ amount: amt, priceUsd: s.priceUsd });
         acc.hasCostBasis = true;
         if (s.timestamp < acc.firstBuyTs) {
           acc.firstBuyTs = s.timestamp;
           acc.firstBuyPriceUsd = s.priceUsd;
         }
+      } else if (amt > 0) {
+        acc.unpricedBuyCount += 1;
       }
     } else if (s.side === 'SELL') {
       acc.sellCount += 1;
@@ -209,19 +215,23 @@ export function analyzeWallets(
         acc.sellVolumeUsdSum += s.usdValue;
         acc.hasSellUsd = true;
       }
-      if (s.priceUsd !== null && amt > 0 && acc.fifoLots.length > 0) {
-        let remaining = amt;
-        while (remaining > 0 && acc.fifoLots.length > 0) {
-          const lot = acc.fifoLots[0];
-          const matched = Math.min(remaining, lot.amount);
-          acc.realizedPnlUsd += matched * (s.priceUsd - lot.priceUsd);
-          acc.hasRealizedPnl = true;
-          lot.amount -= matched;
-          remaining -= matched;
-          if (lot.amount <= 1e-12) {
-            acc.fifoLots.shift();
+      if (s.priceUsd !== null && Number.isFinite(s.priceUsd) && s.priceUsd > 0 && amt > 0) {
+        if (acc.fifoLots.length > 0) {
+          let remaining = amt;
+          while (remaining > 0 && acc.fifoLots.length > 0) {
+            const lot = acc.fifoLots[0];
+            const matched = Math.min(remaining, lot.amount);
+            acc.realizedPnlUsd += matched * (s.priceUsd - lot.priceUsd);
+            acc.hasRealizedPnl = true;
+            lot.amount -= matched;
+            remaining -= matched;
+            if (lot.amount <= 1e-12) {
+              acc.fifoLots.shift();
+            }
           }
         }
+      } else if (amt > 0) {
+        acc.unpricedSellCount += 1;
       }
     }
   }
@@ -314,10 +324,11 @@ export function analyzeWallets(
         ? remainingTokens * (token.priceUsd - costBasisUsd)
         : null;
 
+    const unpricedTotal = acc.unpricedBuyCount + acc.unpricedSellCount;
     const pnlReliable = false; // Short-window RPC scan cannot guarantee genesis-to-now cost basis
     const pnlNote = acc.hasCostBasis
-      ? 'FIFO maliyet yalnızca izlenen penceredeki alımlardan hesaplandı; önceki geçmiş eksik olduğu için K/Z kesin kabul edilmez.'
-      : 'İzlenen pencerede fiyatlı DEX alım kaydı bulunmadığından maliyet temeli ve K/Z hesaplanamadı.';
+      ? `FIFO maliyet yalnızca doğrulanmış gerçekleşme fiyatlı alımlardan hesaplandı${unpricedTotal > 0 ? ` (${unpricedTotal} fiyatsız swap hariç tutuldu)` : ''}; önceki geçmiş eksik olduğu için K/Z kesin kabul edilmez.`
+      : 'İzlenen pencerede doğrulanmış fiyatlı DEX alım kaydı bulunmadığından maliyet temeli ve K/Z hesaplanamadı.';
 
     // Transparent behavior classification
     const categories: WalletCategory[] = [];

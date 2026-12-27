@@ -11,6 +11,9 @@ import {
   fetchMeta,
   fetchSnapshot,
   fetchTests,
+  repairSwapInitiatorsApi,
+  repairSwapPricesApi,
+  retryMissedRangesApi,
   runVerificationTestsApi,
   scanEarlierHistoryApi,
   selectTokenApi,
@@ -53,6 +56,14 @@ const EMPTY_SNAPSHOT: TrackerSnapshot = {
     reorgEvents: 0,
     duplicatesPrevented: 0,
     backfilledBlocks: 0,
+    droppedLogsCount: 0,
+    failedChunks: 0,
+    missedBlockCount: 0,
+    missedRanges: [],
+    txFromResolvedSwaps: 0,
+    txFromUnresolvedSwaps: 0,
+    pricedExecutionSwaps: 0,
+    unpricedSwaps: 0,
     scannedRangeStart: null,
     scannedRangeEnd: null,
     isScanning: false,
@@ -148,6 +159,24 @@ export default function App() {
     setSnapshot(snap);
   }
 
+  async function handleRetryMissedRanges(): Promise<void> {
+    const next = await retryMissedRangesApi();
+    setSnapshot(next);
+    setRefreshKey((k) => k + 1);
+  }
+
+  async function handleRepairInitiators(): Promise<void> {
+    const next = await repairSwapInitiatorsApi();
+    setSnapshot(next);
+    setRefreshKey((k) => k + 1);
+  }
+
+  async function handleRepairPrices(): Promise<void> {
+    const next = await repairSwapPricesApi();
+    setSnapshot(next);
+    setRefreshKey((k) => k + 1);
+  }
+
   const activeChainId: SupportedChainId = snapshot.activeToken?.chainId ?? 56;
   const showMobileHealthSwitch = activeTab === 'health' || activeTab === 'providers';
 
@@ -226,6 +255,9 @@ export default function App() {
               normalization={snapshot.normalization}
               tests={tests}
               onRunTests={handleRunTests}
+              onRetryGaps={handleRetryMissedRanges}
+              onRepairInitiators={handleRepairInitiators}
+              onRepairPrices={handleRepairPrices}
             />
           </div>
         )}

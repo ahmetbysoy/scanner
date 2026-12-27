@@ -574,11 +574,35 @@ export function upsertWalletLabel(
 export function insertTransferEvent(ev: NormalizedTransferEvent): boolean {
   const db = getDatabase();
   const result = db.prepare(`
-    INSERT OR IGNORE INTO token_transfers (
+    INSERT INTO token_transfers (
       chain_id, block_number, tx_hash, tx_index, log_index, token_address,
       from_address, to_address, initiator_address, amount, usd_value,
       timestamp, source, is_swap_related, confirmation_status
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(chain_id, tx_hash, log_index) DO UPDATE SET
+      block_number = excluded.block_number,
+      tx_index = excluded.tx_index,
+      token_address = excluded.token_address,
+      from_address = excluded.from_address,
+      to_address = excluded.to_address,
+      initiator_address = CASE
+        WHEN token_transfers.confirmation_status = 'REORGED' THEN excluded.initiator_address
+        ELSE COALESCE(excluded.initiator_address, token_transfers.initiator_address)
+      END,
+      amount = excluded.amount,
+      usd_value = CASE
+        WHEN token_transfers.confirmation_status = 'REORGED' THEN excluded.usd_value
+        ELSE COALESCE(excluded.usd_value, token_transfers.usd_value)
+      END,
+      timestamp = excluded.timestamp,
+      source = excluded.source,
+      is_swap_related = excluded.is_swap_related,
+      confirmation_status = excluded.confirmation_status
+    WHERE excluded.confirmation_status != 'REORGED'
+      AND (
+        token_transfers.confirmation_status = 'REORGED'
+        OR (token_transfers.confirmation_status = 'LIVE_UNCONFIRMED' AND excluded.confirmation_status = 'CONFIRMED')
+      )
   `).run(
     ev.chainId,
     ev.blockNumber,
@@ -602,12 +626,40 @@ export function insertTransferEvent(ev: NormalizedTransferEvent): boolean {
 export function insertSwapEvent(ev: NormalizedSwapEvent): boolean {
   const db = getDatabase();
   const result = db.prepare(`
-    INSERT OR IGNORE INTO swaps (
+    INSERT INTO swaps (
       chain_id, block_number, tx_hash, tx_index, log_index, pool_address,
       token_address, wallet_address, sender_address, side, token_amount,
       quote_amount, quote_symbol, usd_value, price_usd, timestamp,
       source, confirmation_status, classification_note
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(chain_id, tx_hash, log_index) DO UPDATE SET
+      block_number = excluded.block_number,
+      tx_index = excluded.tx_index,
+      pool_address = excluded.pool_address,
+      token_address = excluded.token_address,
+      wallet_address = excluded.wallet_address,
+      sender_address = excluded.sender_address,
+      side = excluded.side,
+      token_amount = excluded.token_amount,
+      quote_amount = excluded.quote_amount,
+      quote_symbol = excluded.quote_symbol,
+      usd_value = CASE
+        WHEN swaps.confirmation_status = 'REORGED' THEN excluded.usd_value
+        ELSE COALESCE(excluded.usd_value, swaps.usd_value)
+      END,
+      price_usd = CASE
+        WHEN swaps.confirmation_status = 'REORGED' THEN excluded.price_usd
+        ELSE COALESCE(excluded.price_usd, swaps.price_usd)
+      END,
+      timestamp = excluded.timestamp,
+      source = excluded.source,
+      confirmation_status = excluded.confirmation_status,
+      classification_note = excluded.classification_note
+    WHERE excluded.confirmation_status != 'REORGED'
+      AND (
+        swaps.confirmation_status = 'REORGED'
+        OR (swaps.confirmation_status = 'LIVE_UNCONFIRMED' AND excluded.confirmation_status = 'CONFIRMED')
+      )
   `).run(
     ev.chainId,
     ev.blockNumber,
@@ -662,6 +714,246 @@ export function upsertTransaction(
       to_address = COALESCE(excluded.to_address, transactions.to_address),
       timestamp = COALESCE(excluded.timestamp, transactions.timestamp)
   `).run(chainId, txHash, blockNumber, txIndex, fromAddress, toAddress, timestamp, source);
+}
+
+export function queryTransactionsByHashes(
+  chainId: SupportedChainId,
+  txHashes: string[],
+): Map<string, { from: string; to: string | null }> {
+  const result = new Map<string, { from: string; to: string | null }>();
+  const unique = Array.from(new Set(txHashes.map((h) => h.trim().toLowerCase()).filter(Boolean)));
+  if (unique.length === 0) {
+    return result;
+  }
+  const db = getDatabase();
+  const chunkSize = 200;
+  for (let i = 0; i < unique.length; i += chunkSize) {
+    const slice = unique.slice(i, i + chunkSize);
+    const placeholders = slice.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT tx_hash, from_address, to_address FROM transactions WHERE chain_id = ? AND from_address IS NOT NULL AND tx_hash IN (${placeholders})`,
+      )
+      .all(chainId, ...slice) as Array<{ tx_hash: string; from_address: string; to_address: string | null }>;
+    for (const r of rows) {
+      result.set(r.tx_hash.toLowerCase(), {
+        from: r.from_address.toLowerCase(),
+        to: r.to_address ? r.to_address.toLowerCase() : null,
+      });
+    }
+  }
+  return result;
+}
+
+export function querySwapsNeedingInitiatorRepair(
+  chainId: SupportedChainId,
+  tokenAddress: string,
+): Array<{
+  txHash: string;
+  blockNumber: number;
+  txIndex: number;
+  poolAddress: string;
+  timestamp: number;
+  source: string;
+  knownFrom: string | null;
+}> {
+  const db = getDatabase();
+  const rows = db
+    .prepare(
+      `SELECT s.tx_hash, MAX(s.block_number) as block_number, MAX(s.tx_index) as tx_index,
+              MAX(s.pool_address) as pool_address, MAX(s.timestamp) as timestamp, MAX(s.source) as source,
+              MAX(t.from_address) as known_from
+       FROM swaps s
+       LEFT JOIN transactions t ON s.chain_id = t.chain_id AND s.tx_hash = t.tx_hash
+       WHERE s.chain_id = ? AND s.token_address = ? AND s.confirmation_status != 'REORGED'
+         AND (
+           t.from_address IS NULL
+           OR LOWER(s.wallet_address) != LOWER(t.from_address)
+           OR s.classification_note LIKE '%çözümlenemedi%'
+         )
+       GROUP BY s.tx_hash`,
+    )
+    .all(chainId, tokenAddress) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    txHash: String(r.tx_hash).toLowerCase(),
+    blockNumber: Number(r.block_number),
+    txIndex: Number(r.tx_index),
+    poolAddress: String(r.pool_address).toLowerCase(),
+    timestamp: Number(r.timestamp),
+    source: String(r.source),
+    knownFrom: r.known_from ? String(r.known_from).toLowerCase() : null,
+  }));
+}
+
+export function updateSwapWalletAttribution(
+  chainId: SupportedChainId,
+  txHash: string,
+  fromAddress: string,
+): number {
+  const db = getDatabase();
+  const lowerFrom = fromAddress.toLowerCase();
+  const rows = db
+    .prepare(
+      `SELECT id, wallet_address, classification_note FROM swaps WHERE chain_id = ? AND tx_hash = ? AND confirmation_status != 'REORGED'`,
+    )
+    .all(chainId, txHash.toLowerCase()) as Array<{ id: number; wallet_address: string; classification_note: string }>;
+
+  const updateStmt = db.prepare(
+    `UPDATE swaps SET wallet_address = ?, classification_note = ? WHERE id = ?`,
+  );
+  let updated = 0;
+  for (const r of rows) {
+    const oldWallet = r.wallet_address.toLowerCase();
+    const hadFallbackNote = r.classification_note.includes('çözümlenemedi');
+    if (oldWallet === lowerFrom && !hadFallbackNote) {
+      continue;
+    }
+    let nextNote = r.classification_note
+      .replace(/\s*tx\.from çözümlenemedi;[^.]*\./g, '')
+      .trim();
+    if (oldWallet !== lowerFrom) {
+      const caveat = ' Ekonomik kullanıcı adayı tx.from üzerinden alındı (router/aggregator katmanı olabilir).';
+      if (!nextNote.includes('tx.from üzerinden alındı')) {
+        nextNote = `${nextNote}${caveat}`.trim();
+      }
+    }
+    updateStmt.run(lowerFrom, nextNote, r.id);
+    updated += 1;
+  }
+  return updated;
+}
+
+export function updateTransferInitiatorByTx(
+  chainId: SupportedChainId,
+  txHash: string,
+  fromAddress: string,
+): number {
+  const db = getDatabase();
+  const res = db
+    .prepare(
+      `UPDATE token_transfers SET initiator_address = ? WHERE chain_id = ? AND tx_hash = ? AND (initiator_address IS NULL OR LOWER(initiator_address) != ?)`,
+    )
+    .run(fromAddress.toLowerCase(), chainId, txHash.toLowerCase(), fromAddress.toLowerCase());
+  return Number(res.changes);
+}
+
+export function querySwapInitiatorCoverage(
+  chainId: SupportedChainId,
+  tokenAddress: string,
+): {
+  totalSwaps: number;
+  resolvedSwaps: number;
+  unresolvedSwaps: number;
+  unresolvedTxHashes: number;
+} {
+  const db = getDatabase();
+  const row = db
+    .prepare(
+      `SELECT
+         COUNT(*) as total_swaps,
+         SUM(CASE WHEN t.from_address IS NOT NULL AND LOWER(s.wallet_address) = LOWER(t.from_address) THEN 1 ELSE 0 END) as resolved_swaps,
+         COUNT(DISTINCT CASE WHEN t.from_address IS NULL OR LOWER(s.wallet_address) != LOWER(t.from_address) THEN s.tx_hash ELSE NULL END) as unresolved_txs
+       FROM swaps s
+       LEFT JOIN transactions t ON s.chain_id = t.chain_id AND s.tx_hash = t.tx_hash
+       WHERE s.chain_id = ? AND s.token_address = ? AND s.confirmation_status != 'REORGED'`,
+    )
+    .get(chainId, tokenAddress) as {
+    total_swaps: number | null;
+    resolved_swaps: number | null;
+    unresolved_txs: number | null;
+  };
+  const totalSwaps = Number(row.total_swaps ?? 0);
+  const resolvedSwaps = Number(row.resolved_swaps ?? 0);
+  return {
+    totalSwaps,
+    resolvedSwaps,
+    unresolvedSwaps: Math.max(0, totalSwaps - resolvedSwaps),
+    unresolvedTxHashes: Number(row.unresolved_txs ?? 0),
+  };
+}
+
+export interface SwapPriceRepairRow {
+  id: number;
+  poolAddress: string;
+  tokenAmount: number | null;
+  quoteAmount: number | null;
+  quoteSymbol: string | null;
+  timestamp: number;
+  priceUsd: number | null;
+  classificationNote: string;
+}
+
+export function querySwapsNeedingPriceRepair(
+  chainId: SupportedChainId,
+  tokenAddress: string,
+): SwapPriceRepairRow[] {
+  const db = getDatabase();
+  const rows = db
+    .prepare(
+      `SELECT id, pool_address, token_amount, quote_amount, quote_symbol, timestamp, price_usd, classification_note
+       FROM swaps
+       WHERE chain_id = ? AND token_address = ? AND confirmation_status != 'REORGED'
+         AND (
+           classification_note NOT LIKE '%Fiyat:%'
+           OR (price_usd IS NULL AND quote_amount IS NOT NULL AND token_amount IS NOT NULL AND token_amount > 0)
+         )`,
+    )
+    .all(chainId, tokenAddress) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: Number(r.id),
+    poolAddress: String(r.pool_address).toLowerCase(),
+    tokenAmount: r.token_amount === null ? null : Number(r.token_amount),
+    quoteAmount: r.quote_amount === null ? null : Number(r.quote_amount),
+    quoteSymbol: r.quote_symbol ? String(r.quote_symbol) : null,
+    timestamp: Number(r.timestamp),
+    priceUsd: r.price_usd === null ? null : Number(r.price_usd),
+    classificationNote: String(r.classification_note),
+  }));
+}
+
+export function updateSwapPricing(
+  id: number,
+  priceUsd: number | null,
+  usdValue: number | null,
+  priceSourceNote: string,
+  existingNote: string,
+): void {
+  const db = getDatabase();
+  const stripped = existingNote.replace(/\s*Fiyat:[^.]*\./g, '').trim();
+  const nextNote = `${stripped} ${priceSourceNote}`.trim();
+  db.prepare(`UPDATE swaps SET price_usd = ?, usd_value = ?, classification_note = ? WHERE id = ?`).run(
+    priceUsd,
+    usdValue,
+    nextNote,
+    id,
+  );
+}
+
+export function querySwapPricingCoverage(
+  chainId: SupportedChainId,
+  tokenAddress: string,
+): {
+  totalSwaps: number;
+  verifiedPriceSwaps: number;
+  unverifiedOrNullSwaps: number;
+} {
+  const db = getDatabase();
+  const row = db
+    .prepare(
+      `SELECT
+         COUNT(*) as total_swaps,
+         SUM(CASE WHEN price_usd IS NOT NULL AND price_usd > 0 AND classification_note LIKE '%Fiyat:%' AND classification_note NOT LIKE '%bulunamadı%' THEN 1 ELSE 0 END) as verified_price
+       FROM swaps
+       WHERE chain_id = ? AND token_address = ? AND confirmation_status != 'REORGED'`,
+    )
+    .get(chainId, tokenAddress) as { total_swaps: number | null; verified_price: number | null };
+  const totalSwaps = Number(row.total_swaps ?? 0);
+  const verifiedPriceSwaps = Number(row.verified_price ?? 0);
+  return {
+    totalSwaps,
+    verifiedPriceSwaps,
+    unverifiedOrNullSwaps: Math.max(0, totalSwaps - verifiedPriceSwaps),
+  };
 }
 
 export function saveWalletMetricsBatch(rows: WalletMetricRow[]): void {

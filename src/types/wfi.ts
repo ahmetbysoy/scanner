@@ -324,6 +324,15 @@ export interface DataSourceHealth {
   verificationNote: string;
 }
 
+export interface MissedBlockRange {
+  fromBlock: number;
+  toBlock: number;
+  stream: 'TRANSFER' | 'SWAP' | 'BACKFILL';
+  reason: string;
+  attempts: number;
+  recordedAt: number;
+}
+
 export interface TestResultItem {
   id: string;
   code: string;
@@ -396,6 +405,14 @@ export interface TrackerSnapshot {
     reorgEvents: number;
     duplicatesPrevented: number;
     backfilledBlocks: number;
+    droppedLogsCount: number;
+    failedChunks: number;
+    missedBlockCount: number;
+    missedRanges: MissedBlockRange[];
+    txFromResolvedSwaps: number;
+    txFromUnresolvedSwaps: number;
+    pricedExecutionSwaps: number;
+    unpricedSwaps: number;
     scannedRangeStart: number | null;
     scannedRangeEnd: number | null;
     isScanning: boolean;

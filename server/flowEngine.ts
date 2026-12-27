@@ -244,8 +244,8 @@ export function buildIndicatorSeries(params: {
       }
     }
 
-    const priceForUsd = candle?.close ?? token.priceUsd;
     const isLatestBucket = b === activeBuckets[activeBuckets.length - 1];
+    const priceForUsd = candle?.close ?? (isLatestBucket ? token.priceUsd : null);
 
     points.push({
       timestamp: b,

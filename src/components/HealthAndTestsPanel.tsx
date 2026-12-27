@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Loader2, Play } from 'lucide-react';
+import { Loader2, Play, RotateCcw } from 'lucide-react';
 import type { DataSourceHealth, NormalizationMeta, TestResultItem, TrackerSnapshot } from '../types/wfi.ts';
 import { formatTimestamp } from '../utils/format.ts';
 
@@ -9,6 +9,9 @@ interface HealthAndTestsPanelProps {
   normalization: NormalizationMeta;
   tests: TestResultItem[];
   onRunTests: () => Promise<void>;
+  onRetryGaps: () => Promise<void>;
+  onRepairInitiators: () => Promise<void>;
+  onRepairPrices: () => Promise<void>;
 }
 
 export function HealthAndTestsPanel({
@@ -17,8 +20,14 @@ export function HealthAndTestsPanel({
   normalization,
   tests,
   onRunTests,
+  onRetryGaps,
+  onRepairInitiators,
+  onRepairPrices,
 }: HealthAndTestsPanelProps) {
   const [running, setRunning] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [repairingTx, setRepairingTx] = useState(false);
+  const [repairingPrice, setRepairingPrice] = useState(false);
 
   async function handleRun(): Promise<void> {
     setRunning(true);
@@ -26,6 +35,33 @@ export function HealthAndTestsPanel({
       await onRunTests();
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function handleRetryGaps(): Promise<void> {
+    setRetrying(true);
+    try {
+      await onRetryGaps();
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  async function handleRepairInitiators(): Promise<void> {
+    setRepairingTx(true);
+    try {
+      await onRepairInitiators();
+    } finally {
+      setRepairingTx(false);
+    }
+  }
+
+  async function handleRepairPrices(): Promise<void> {
+    setRepairingPrice(true);
+    try {
+      await onRepairPrices();
+    } finally {
+      setRepairingPrice(false);
     }
   }
 
@@ -67,8 +103,82 @@ export function HealthAndTestsPanel({
               <p className="mt-0.5 text-[12px] text-slate-400">
                 Son blok: {ingestion.lastProcessedBlock ?? '—'} · Taranan aralık: {ingestion.scannedRangeStart ?? '—'}–{ingestion.scannedRangeEnd ?? '—'} · Reorg: {ingestion.reorgEvents} · Engellenen mükerrer: {ingestion.duplicatesPrevented} · Tamamlanan eksik blok: {ingestion.backfilledBlocks}
               </p>
+              <p className={`mt-1 text-[12px] ${ingestion.missedBlockCount > 0 || ingestion.droppedLogsCount > 0 || ingestion.failedChunks > 0 || ingestion.txFromUnresolvedSwaps > 0 || ingestion.unpricedSwaps > 0 ? 'text-amber-300' : 'text-emerald-400'}`}>
+                Eksik / kurtarılamayan blok: <span className="font-mono-num font-semibold">{ingestion.missedBlockCount}</span> · Başarısız RPC parçası: <span className="font-mono-num font-semibold">{ingestion.failedChunks}</span> · Düşen log: <span className="font-mono-num font-semibold">{ingestion.droppedLogsCount}</span> · Swap tx.from: <span className="font-mono-num font-semibold">{ingestion.txFromResolvedSwaps}/{ingestion.txFromUnresolvedSwaps}</span> · Tarihsel fiyatlı/eksik: <span className="font-mono-num font-semibold">{ingestion.pricedExecutionSwaps}/{ingestion.unpricedSwaps}</span>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {ingestion.unpricedSwaps > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRepairPrices}
+                  disabled={repairingPrice || ingestion.isScanning}
+                  className="flex cursor-pointer items-center gap-2 rounded bg-emerald-500 px-3.5 py-1.5 text-[12px] font-medium text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {repairingPrice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                  {repairingPrice ? 'Onarılıyor...' : 'Eski Fiyatları Onar'}
+                </button>
+              )}
+              {ingestion.txFromUnresolvedSwaps > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRepairInitiators}
+                  disabled={repairingTx || ingestion.isScanning}
+                  className="flex cursor-pointer items-center gap-2 rounded bg-sky-500 px-3.5 py-1.5 text-[12px] font-medium text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-60"
+                >
+                  {repairingTx ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                  {repairingTx ? 'Onarılıyor...' : 'Eksik tx.from Onar'}
+                </button>
+              )}
+              {ingestion.missedRanges.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRetryGaps}
+                  disabled={retrying || ingestion.isScanning}
+                  className="flex cursor-pointer items-center gap-2 rounded bg-amber-500 px-3.5 py-1.5 text-[12px] font-medium text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60"
+                >
+                  {retrying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                  {retrying ? 'Yeniden taranıyor...' : 'Eksik Blokları Yeniden Dene'}
+                </button>
+              )}
             </div>
           </div>
+
+          {ingestion.missedRanges.length > 0 && (
+            <div className="mt-3 overflow-x-auto border-b border-amber-500/30 pb-3">
+              <div className="mb-1.5 text-[11px] font-medium text-amber-300">
+                Kurtarılamayan Blok Aralıkları ({ingestion.missedRanges.length})
+              </div>
+              <table className="w-full min-w-[680px] border-collapse text-left text-[11px]">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-1.5 pr-3">Akış</th>
+                    <th className="py-1.5 pr-3">Blok Aralığı</th>
+                    <th className="py-1.5 pr-3 text-right">Blok Sayısı</th>
+                    <th className="py-1.5 pr-3 text-right">Deneme</th>
+                    <th className="py-1.5 pr-3">Zaman</th>
+                    <th className="py-1.5">Hata Nedeni</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ingestion.missedRanges.map((r) => (
+                    <tr key={`${r.stream}-${r.fromBlock}-${r.toBlock}`} className="border-b border-slate-800/40">
+                      <td className="py-1.5 pr-3 font-medium text-amber-200">{r.stream}</td>
+                      <td className="font-mono-num py-1.5 pr-3 text-slate-200">
+                        #{r.fromBlock}–#{r.toBlock}
+                      </td>
+                      <td className="font-mono-num py-1.5 pr-3 text-right text-slate-300">
+                        {r.toBlock - r.fromBlock + 1}
+                      </td>
+                      <td className="font-mono-num py-1.5 pr-3 text-right text-slate-300">{r.attempts}</td>
+                      <td className="font-mono-num py-1.5 pr-3 text-slate-400">{formatTimestamp(r.recordedAt)}</td>
+                      <td className="py-1.5 text-rose-300">{r.reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <div className="mt-3 overflow-x-auto">
             <table className="w-full min-w-[920px] border-collapse text-left text-[12px]">

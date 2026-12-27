@@ -2,6 +2,7 @@ import type {
   AnomalyEventItem,
   BinanceTradeEvent,
   DataSourceHealth,
+  MissedBlockRange,
   PoolInfo,
   SignalEventItem,
   SupportedChainId,
@@ -15,6 +16,7 @@ import type {
 import {
   EVENT_TOPICS,
   getChainConfigs,
+  getTimeframeSeconds,
   isValidAddress,
   normalizeAddress,
 } from './config.ts';
@@ -25,13 +27,21 @@ import {
   markBlockReorged,
   queryCheckpoint,
   queryRelationships,
+  querySwapInitiatorCoverage,
+  querySwapPricingCoverage,
   querySwaps,
+  querySwapsNeedingInitiatorRepair,
+  querySwapsNeedingPriceRepair,
+  queryTransactionsByHashes,
   queryTransfers,
   queryWalletMetrics,
   saveIndicatorSeries,
   saveRelationshipsBatch,
   saveSignalsAndAnomalies,
   saveWalletMetricsBatch,
+  updateSwapPricing,
+  updateSwapWalletAttribution,
+  updateTransferInitiatorByTx,
   upsertCheckpoint,
   upsertDataSourceHealth,
   upsertPools,
@@ -43,8 +53,11 @@ import {
   getLogsPaged,
   getLatestBlockNumber,
   getRpcHealthList,
+  prefetchBlockTimestamps,
+  prefetchTransactionsByHash,
   readTokenBalanceOnChain,
   readTokenMetadataOnChain,
+  type LogChunkFailure,
   type RawRpcLog,
 } from './rpc.ts';
 import {
@@ -69,6 +82,13 @@ import {
 } from './analyzer.ts';
 import { buildIndicatorSeries } from './flowEngine.ts';
 import { detectAnomalies, generateSignals } from './signals.ts';
+import {
+  derivePoolQuoteInfo,
+  isStablecoinQuote,
+  prefetchBinanceMinutePrices,
+  resolveQuoteBinanceSymbol,
+  resolveSwapExecutionPrice,
+} from './pricing.ts';
 
 export class WfiTracker {
   private activeToken: TokenInfo | null = null;
@@ -89,6 +109,11 @@ export class WfiTracker {
   private reorgEvents = 0;
   private duplicatesPrevented = 0;
   private backfilledBlocks = 0;
+  private missedRanges: MissedBlockRange[] = [];
+  private failedChunks = 0;
+  private droppedLogsCount = 0;
+  private backfillQueue: Array<{ fromBlock: number; toBlock: number; seq: number }> = [];
+  private backfillInFlight = false;
   private isScanning = false;
   private scanStatus = 'Henüz token seçilmedi.';
   private walletRows: WalletMetricRow[] = [];
@@ -139,7 +164,8 @@ export class WfiTracker {
         this.reorgEvents += 1;
         if (this.activeToken) {
           markBlockReorged(this.activeToken.chainId, blockNum);
-          this.scanStatus = `Block reorg algılandı (blok #${blockNum}: ${expected.slice(0, 8)} ≠ ${actual.slice(0, 8)}). Olaylar REORGED işaretlendi.`;
+          this.scanStatus = `Block reorg algılandı (blok #${blockNum}: ${expected.slice(0, 8)} ≠ ${actual.slice(0, 8)}). Olaylar REORGED işaretlendi ve kanonik blok yeniden taranıyor.`;
+          void this.backfillMissingBlocks(blockNum, blockNum);
         }
         this.scheduleSnapshotBroadcast();
       },
@@ -204,8 +230,8 @@ export class WfiTracker {
   }
 
   public getSnapshot(): TrackerSnapshot {
-    const swaps = this.activeToken ? querySwaps(this.activeToken.chainId, this.activeToken.address, 600) : [];
-    const transfers = this.activeToken ? queryTransfers(this.activeToken.chainId, this.activeToken.address, 600) : [];
+    const swaps = this.activeToken ? querySwaps(this.activeToken.chainId, this.activeToken.address, 1500) : [];
+    const transfers = this.activeToken ? queryTransfers(this.activeToken.chainId, this.activeToken.address, 1500) : [];
     const binanceTrades = this.binance.getAllTrades();
 
     const { series, normalization } = this.activeToken
@@ -235,6 +261,13 @@ export class WfiTracker {
     const latest = series.length > 0 ? series[series.length - 1] : null;
     const latestWithOnChain = [...series].reverse().find((p) => p.hasOnChainData) ?? null;
     const latestWithBn = [...series].reverse().find((p) => p.hasBinanceData) ?? null;
+
+    const coverage = this.activeToken
+      ? querySwapInitiatorCoverage(this.activeToken.chainId, this.activeToken.address)
+      : { totalSwaps: 0, resolvedSwaps: 0, unresolvedSwaps: 0, unresolvedTxHashes: 0 };
+    const priceCoverage = this.activeToken
+      ? querySwapPricingCoverage(this.activeToken.chainId, this.activeToken.address)
+      : { totalSwaps: 0, verifiedPriceSwaps: 0, unverifiedOrNullSwaps: 0 };
 
     return {
       activeToken: this.activeToken,
@@ -278,6 +311,14 @@ export class WfiTracker {
         reorgEvents: this.reorgEvents,
         duplicatesPrevented: this.duplicatesPrevented,
         backfilledBlocks: this.backfilledBlocks,
+        droppedLogsCount: this.droppedLogsCount,
+        failedChunks: this.failedChunks,
+        missedBlockCount: this.getMissedBlockCount(),
+        missedRanges: this.missedRanges.map((r) => ({ ...r })),
+        txFromResolvedSwaps: coverage.resolvedSwaps,
+        txFromUnresolvedSwaps: coverage.unresolvedSwaps,
+        pricedExecutionSwaps: priceCoverage.verifiedPriceSwaps,
+        unpricedSwaps: priceCoverage.unverifiedOrNullSwaps,
         scannedRangeStart: this.scannedRangeStart,
         scannedRangeEnd: this.scannedRangeEnd,
         isScanning: this.isScanning,
@@ -358,6 +399,10 @@ export class WfiTracker {
     this.reorgEvents = 0;
     this.duplicatesPrevented = 0;
     this.backfilledBlocks = 0;
+    this.missedRanges = [];
+    this.failedChunks = 0;
+    this.droppedLogsCount = 0;
+    this.backfillQueue = [];
 
     this.scanStatus = 'Token kontratı zincir üzerinde doğrulanıyor...';
     this.isScanning = true;
@@ -503,7 +548,13 @@ export class WfiTracker {
     this.scannedRangeEnd = head;
     this.scanStatus = `Son ${span} blok taranıyor (#${fromBlock} → #${head})...`;
 
-    await this.scanBlockRange(fromBlock, head, 'CONFIRMED', `${cfg.shortName} RPC eth_getLogs`);
+    const initialScan = await this.scanBlockRange(
+      fromBlock,
+      head,
+      'CONFIRMED',
+      `${cfg.shortName} RPC eth_getLogs`,
+      { expectedSeq: mySeq },
+    );
     if (mySeq !== this.selectionSeq) {
       return this.getSnapshot();
     }
@@ -527,7 +578,7 @@ export class WfiTracker {
           toAddress: tx.to,
           initiatorAddress: null,
           amount: Number.isFinite(amt) ? amt : null,
-          usdValue: tokenInfo.priceUsd !== null && Number.isFinite(amt) ? amt * tokenInfo.priceUsd : null,
+          usdValue: null,
           timestamp: tx.timestamp,
           source: `Etherscan API V2 (chainid=${params.chainId})`,
           isSwapRelated: this.knownPoolSet.has(tx.from) || this.knownPoolSet.has(tx.to),
@@ -552,10 +603,37 @@ export class WfiTracker {
       this.backfilledBlocks,
     );
 
+    // 6.5 Repair any legacy swap rows in SQLite whose wallet_address lacked tx.from or price_usd used stale spot price
+    const repairRes = await this.repairSwapInitiatorsInternal(mySeq);
+    if (mySeq !== this.selectionSeq) {
+      return this.getSnapshot();
+    }
+    const priceRepairRes = await this.repairSwapPricesInternal(mySeq);
+    if (mySeq !== this.selectionSeq) {
+      return this.getSnapshot();
+    }
+
     // 7. Recompute wallet metrics, relationships, indicators, anomalies & signals
     this.recomputeAll();
     this.isScanning = false;
-    this.scanStatus = `Canlı takip aktif (blok #${head}). ${this.pools.length} havuz izleniyor.`;
+    const missedCount = this.getMissedBlockCount();
+    const warnings: string[] = [];
+    if (missedCount > 0 || initialScan.failedChunks > 0) {
+      warnings.push(`${missedCount} eksik blok (${this.failedChunks} başarısız parça)`);
+    }
+    if (this.droppedLogsCount > 0) {
+      warnings.push(`${this.droppedLogsCount} düşen log`);
+    }
+    if (repairRes.unresolvedSwaps > 0) {
+      warnings.push(`${repairRes.unresolvedSwaps} swap için tx.from çözümlenemedi`);
+    }
+    if (priceRepairRes.unverifiedSwaps > 0) {
+      warnings.push(`${priceRepairRes.unverifiedSwaps} swap için tarihsel fiyat eksik`);
+    }
+    this.scanStatus =
+      warnings.length > 0
+        ? `Canlı takip aktif (blok #${head}). Uyarı: ${warnings.join(', ')}.`
+        : `Canlı takip aktif (blok #${head}). ${this.pools.length} havuz izleniyor (eksik blok: 0, eksik tx.from: 0, tarihsel fiyat: %100).`;
 
     // 8. Refresh on-chain balances for top wallets in background
     void this.refreshTopWalletBalances();
@@ -588,19 +666,289 @@ export class WfiTracker {
     this.scanStatus = `Daha eski blok aralığı taranıyor (#${newStart} → #${currentStart - 1})...`;
     try {
       const cfg = getChainConfigs()[this.activeToken.chainId];
-      await this.scanBlockRange(newStart, currentStart - 1, 'CONFIRMED', `${cfg.shortName} RPC eth_getLogs`);
+      const scanRes = await this.scanBlockRange(
+        newStart,
+        currentStart - 1,
+        'CONFIRMED',
+        `${cfg.shortName} RPC eth_getLogs`,
+        { expectedSeq: mySeq },
+      );
       if (mySeq !== this.selectionSeq) {
         return this.getSnapshot();
       }
       this.scannedRangeStart = newStart;
       this.recomputeAll();
-      this.scanStatus = `Geçmiş tarama genişletildi (#${newStart} → #${this.scannedRangeEnd}).`;
+      this.scanStatus =
+        scanRes.missedBlocks > 0 || scanRes.droppedLogs > 0
+          ? `Geçmiş tarama genişletildi (#${newStart} → #${this.scannedRangeEnd}). Uyarı: bu aralıkta ${scanRes.missedBlocks} eksik blok (${scanRes.failedChunks} başarısız parça), ${scanRes.droppedLogs} düşen log.`
+          : `Geçmiş tarama genişletildi (#${newStart} → #${this.scannedRangeEnd}, eksik blok: 0).`;
     } finally {
       if (mySeq === this.selectionSeq) {
         this.isScanning = false;
       }
     }
     return this.getSnapshot();
+  }
+
+  public async retryMissedRanges(): Promise<TrackerSnapshot> {
+    if (!this.activeToken || this.isScanning) {
+      return this.getSnapshot();
+    }
+    const pending = this.missedRanges.map((r) => ({ ...r }));
+    if (pending.length === 0) {
+      return this.getSnapshot();
+    }
+    const mySeq = this.selectionSeq;
+    const cfg = getChainConfigs()[this.activeToken.chainId];
+    this.isScanning = true;
+    this.scanStatus = `${pending.length} eksik blok aralığı yeniden taranıyor...`;
+    let recoveredBlocks = 0;
+    let remainingFailedChunks = 0;
+    try {
+      for (const item of pending) {
+        if (mySeq !== this.selectionSeq || !this.activeToken) {
+          break;
+        }
+        const onlyStream: 'TRANSFER' | 'SWAP' | 'ALL' =
+          item.stream === 'BACKFILL' ? 'ALL' : item.stream;
+        const res = await this.scanBlockRange(
+          item.fromBlock,
+          item.toBlock,
+          'CONFIRMED',
+          `${cfg.shortName} RPC retry`,
+          { isBackfill: true, expectedSeq: mySeq, onlyStream, recordFailures: false },
+        );
+        if (mySeq !== this.selectionSeq) {
+          break;
+        }
+        // Remove the previous entry before inserting any still-failing sub-ranges with incremented attempts
+        this.removeExactRange(item.stream, item.fromBlock, item.toBlock);
+        if (res.failedRanges.length === 0) {
+          this.removeResolvedRange(item.stream, item.fromBlock, item.toBlock);
+          recoveredBlocks += res.succeededBlocks;
+          this.backfilledBlocks += res.succeededBlocks;
+        } else {
+          recoveredBlocks += res.succeededBlocks;
+          this.backfilledBlocks += res.succeededBlocks;
+          remainingFailedChunks += res.failedChunks;
+          for (const f of res.failedRanges) {
+            this.recordMissedRanges(item.stream, [
+              { ...f, attempts: item.attempts + f.attempts },
+            ]);
+          }
+        }
+      }
+      if (mySeq === this.selectionSeq && this.activeToken) {
+        this.recomputeAll();
+        const missedAfter = this.getMissedBlockCount();
+        this.scanStatus =
+          missedAfter === 0
+            ? `Tüm eksik aralıklar kurtarıldı (+${recoveredBlocks} blok). Eksik blok: 0.`
+            : `Yeniden deneme tamamlandı (+${recoveredBlocks} blok kurtarıldı). Kalan eksik blok: ${missedAfter} (${remainingFailedChunks} başarısız parça).`;
+        upsertCheckpoint(
+          this.activeToken.chainId,
+          this.activeToken.address,
+          this.lastProcessedBlock ?? 0,
+          null,
+          this.scannedRangeStart,
+          this.scannedRangeEnd,
+          this.reorgEvents,
+          this.duplicatesPrevented,
+          this.backfilledBlocks,
+        );
+        const snap = this.getSnapshot();
+        this.emit('snapshot', snap);
+        return snap;
+      }
+    } finally {
+      if (mySeq === this.selectionSeq) {
+        this.isScanning = false;
+      }
+    }
+    return this.getSnapshot();
+  }
+
+  private async repairSwapInitiatorsInternal(
+    expectedSeq = this.selectionSeq,
+  ): Promise<{ repairedSwaps: number; unresolvedSwaps: number }> {
+    if (!this.activeToken) {
+      return { repairedSwaps: 0, unresolvedSwaps: 0 };
+    }
+    const tokenSnap = this.activeToken;
+    const chainId = tokenSnap.chainId;
+    const needing = querySwapsNeedingInitiatorRepair(chainId, tokenSnap.address);
+    if (needing.length === 0) {
+      const cov = querySwapInitiatorCoverage(chainId, tokenSnap.address);
+      return { repairedSwaps: 0, unresolvedSwaps: cov.unresolvedSwaps };
+    }
+
+    // Seed txCache with any knownFrom already in transactions table
+    const hashesToFetch: string[] = [];
+    for (const row of needing) {
+      if (row.knownFrom && !this.txCache.has(row.txHash)) {
+        this.txCache.set(row.txHash, { from: row.knownFrom, to: null });
+      }
+      if (!this.txCache.has(row.txHash)) {
+        hashesToFetch.push(row.txHash);
+      }
+    }
+
+    if (hashesToFetch.length > 0) {
+      const dbCached = queryTransactionsByHashes(chainId, hashesToFetch);
+      for (const [h, info] of dbCached.entries()) {
+        this.txCache.set(h, info);
+      }
+      const stillMissing = hashesToFetch.filter((h) => !this.txCache.has(h));
+      if (stillMissing.length > 0) {
+        await prefetchTransactionsByHash(chainId, stillMissing, this.txCache, 20, 6);
+      }
+    }
+
+    if (expectedSeq !== this.selectionSeq || this.activeToken?.address !== tokenSnap.address) {
+      return { repairedSwaps: 0, unresolvedSwaps: 0 };
+    }
+
+    let repairedSwaps = 0;
+    for (const row of needing) {
+      const cached = this.txCache.get(row.txHash);
+      if (!cached?.from) {
+        continue;
+      }
+      upsertTransaction(
+        chainId,
+        row.txHash,
+        row.blockNumber,
+        row.txIndex,
+        cached.from,
+        cached.to ?? row.poolAddress,
+        row.timestamp,
+        row.source,
+      );
+      repairedSwaps += updateSwapWalletAttribution(chainId, row.txHash, cached.from);
+      updateTransferInitiatorByTx(chainId, row.txHash, cached.from);
+    }
+
+    const cov = querySwapInitiatorCoverage(chainId, tokenSnap.address);
+    return { repairedSwaps, unresolvedSwaps: cov.unresolvedSwaps };
+  }
+
+  public async repairSwapInitiators(): Promise<TrackerSnapshot> {
+    if (!this.activeToken || this.isScanning) {
+      return this.getSnapshot();
+    }
+    const mySeq = this.selectionSeq;
+    this.isScanning = true;
+    this.scanStatus = 'Eksik swap tx.from adresleri RPC üzerinden onarılıyor...';
+    try {
+      const res = await this.repairSwapInitiatorsInternal(mySeq);
+      if (mySeq !== this.selectionSeq || !this.activeToken) {
+        return this.getSnapshot();
+      }
+      this.recomputeAll();
+      this.scanStatus =
+        res.unresolvedSwaps === 0
+          ? `Tüm swap cüzdan atamaları doğrulandı (${res.repairedSwaps} kayıt tx.from ile onarıldı).`
+          : `${res.repairedSwaps} swap onarıldı; ${res.unresolvedSwaps} swap için tx.from hâlâ çözümlenemedi.`;
+      const snap = this.getSnapshot();
+      this.emit('snapshot', snap);
+      return snap;
+    } finally {
+      if (mySeq === this.selectionSeq) {
+        this.isScanning = false;
+      }
+    }
+  }
+
+  private async repairSwapPricesInternal(
+    expectedSeq = this.selectionSeq,
+  ): Promise<{ repairedSwaps: number; unverifiedSwaps: number }> {
+    if (!this.activeToken) {
+      return { repairedSwaps: 0, unverifiedSwaps: 0 };
+    }
+    const tokenSnap = this.activeToken;
+    const chainId = tokenSnap.chainId;
+    const rows = querySwapsNeedingPriceRepair(chainId, tokenSnap.address);
+    if (rows.length === 0) {
+      const cov = querySwapPricingCoverage(chainId, tokenSnap.address);
+      return { repairedSwaps: 0, unverifiedSwaps: cov.unverifiedOrNullSwaps };
+    }
+
+    // Prefetch Binance 1m quote prices for all non-stablecoin quote assets across exact swap timestamps
+    const tsBySymbol = new Map<string, number[]>();
+    for (const r of rows) {
+      const pool = this.poolsByAddress.get(r.poolAddress);
+      const derived = derivePoolQuoteInfo(pool, tokenSnap.address);
+      const qSymbol = derived.quoteSymbol ?? r.quoteSymbol;
+      if (isStablecoinQuote(chainId, derived.quoteAddress, qSymbol)) {
+        continue;
+      }
+      const bnSym = resolveQuoteBinanceSymbol(derived.quoteAddress, qSymbol);
+      if (bnSym) {
+        const list = tsBySymbol.get(bnSym) ?? [];
+        list.push(r.timestamp);
+        tsBySymbol.set(bnSym, list);
+      }
+    }
+    await Promise.all(
+      Array.from(tsBySymbol.entries()).map(([sym, tsList]) =>
+        prefetchBinanceMinutePrices(sym, tsList),
+      ),
+    );
+    if (expectedSeq !== this.selectionSeq || this.activeToken?.address !== tokenSnap.address) {
+      return { repairedSwaps: 0, unverifiedSwaps: 0 };
+    }
+
+    const ohlcvMaxDeltaMs = getTimeframeSeconds(this.timeframe) * 1000;
+    let repairedSwaps = 0;
+    for (const r of rows) {
+      const pool = this.poolsByAddress.get(r.poolAddress);
+      const derived = derivePoolQuoteInfo(pool, tokenSnap.address);
+      const resolved = resolveSwapExecutionPrice({
+        chainId,
+        token: tokenSnap,
+        pool,
+        tokenAmount: r.tokenAmount,
+        quoteAmount: r.quoteAmount,
+        quoteSymbol: derived.quoteSymbol ?? r.quoteSymbol,
+        quoteAddress: derived.quoteAddress,
+        timestampMs: r.timestamp,
+        ohlcv: this.ohlcv,
+        ohlcvMaxDeltaMs,
+        isLiveEvent: false,
+      });
+      updateSwapPricing(r.id, resolved.priceUsd, resolved.usdValue, resolved.priceSourceNote, r.classificationNote);
+      repairedSwaps += 1;
+    }
+
+    const cov = querySwapPricingCoverage(chainId, tokenSnap.address);
+    return { repairedSwaps, unverifiedSwaps: cov.unverifiedOrNullSwaps };
+  }
+
+  public async repairSwapPrices(): Promise<TrackerSnapshot> {
+    if (!this.activeToken || this.isScanning) {
+      return this.getSnapshot();
+    }
+    const mySeq = this.selectionSeq;
+    this.isScanning = true;
+    this.scanStatus = 'Eski swap fiyatları gerçek gerçekleşme fiyatlarıyla onarılıyor...';
+    try {
+      const res = await this.repairSwapPricesInternal(mySeq);
+      if (mySeq !== this.selectionSeq || !this.activeToken) {
+        return this.getSnapshot();
+      }
+      this.recomputeAll();
+      this.scanStatus =
+        res.unverifiedSwaps === 0
+          ? `Tüm swap fiyatları doğrulandı (${res.repairedSwaps} kayıt onarıldı).`
+          : `${res.repairedSwaps} swap fiyatı güncellendi; ${res.unverifiedSwaps} swap için tarihsel fiyat bulunamadı (null korundu).`;
+      const snap = this.getSnapshot();
+      this.emit('snapshot', snap);
+      return snap;
+    } finally {
+      if (mySeq === this.selectionSeq) {
+        this.isScanning = false;
+      }
+    }
   }
 
   private async refreshOhlcv(expectedSeq = this.selectionSeq): Promise<void> {
@@ -635,32 +983,150 @@ export class WfiTracker {
     }
   }
 
+  private countUniqueBlocks(ranges: Array<{ fromBlock: number; toBlock: number }>): number {
+    const valid = ranges
+      .filter((r) => Number.isFinite(r.fromBlock) && Number.isFinite(r.toBlock) && r.toBlock >= r.fromBlock)
+      .sort((a, b) => a.fromBlock - b.fromBlock || a.toBlock - b.toBlock);
+    if (valid.length === 0) {
+      return 0;
+    }
+    let total = 0;
+    let curStart = valid[0].fromBlock;
+    let curEnd = valid[0].toBlock;
+    for (let i = 1; i < valid.length; i += 1) {
+      const next = valid[i];
+      if (next.fromBlock <= curEnd + 1) {
+        curEnd = Math.max(curEnd, next.toBlock);
+      } else {
+        total += curEnd - curStart + 1;
+        curStart = next.fromBlock;
+        curEnd = next.toBlock;
+      }
+    }
+    total += curEnd - curStart + 1;
+    return total;
+  }
+
+  private getMissedBlockCount(): number {
+    return this.countUniqueBlocks(this.missedRanges);
+  }
+
+  private recordMissedRanges(stream: MissedBlockRange['stream'], failures: LogChunkFailure[]): void {
+    const now = Date.now();
+    for (const f of failures) {
+      const existing = this.missedRanges.find(
+        (r) => r.stream === stream && r.fromBlock === f.fromBlock && r.toBlock === f.toBlock,
+      );
+      if (existing) {
+        existing.attempts = Math.max(existing.attempts, f.attempts);
+        existing.reason = f.reason;
+        existing.recordedAt = now;
+      } else {
+        this.missedRanges.push({
+          fromBlock: f.fromBlock,
+          toBlock: f.toBlock,
+          stream,
+          reason: f.reason,
+          attempts: f.attempts,
+          recordedAt: now,
+        });
+      }
+    }
+    this.missedRanges.sort((a, b) => a.fromBlock - b.fromBlock || a.toBlock - b.toBlock);
+  }
+
+  private removeExactRange(stream: MissedBlockRange['stream'], fromBlock: number, toBlock: number): void {
+    this.missedRanges = this.missedRanges.filter(
+      (r) => !(r.stream === stream && r.fromBlock === fromBlock && r.toBlock === toBlock),
+    );
+  }
+
+  private removeResolvedRange(stream: MissedBlockRange['stream'], fromBlock: number, toBlock: number): void {
+    const next: MissedBlockRange[] = [];
+    for (const r of this.missedRanges) {
+      const matchesStream = stream === 'BACKFILL' || r.stream === stream;
+      if (!matchesStream || r.toBlock < fromBlock || r.fromBlock > toBlock) {
+        next.push(r);
+        continue;
+      }
+      if (r.fromBlock < fromBlock) {
+        next.push({ ...r, toBlock: fromBlock - 1 });
+      }
+      if (r.toBlock > toBlock) {
+        next.push({ ...r, fromBlock: toBlock + 1 });
+      }
+    }
+    this.missedRanges = next;
+  }
+
   private async scanBlockRange(
     fromBlock: number,
     toBlock: number,
     confirmationStatus: 'CONFIRMED' | 'LIVE_UNCONFIRMED',
     source: string,
-  ): Promise<{ swapCount: number; transferCount: number }> {
+    options?: {
+      isBackfill?: boolean;
+      expectedSeq?: number;
+      onlyStream?: 'TRANSFER' | 'SWAP' | 'ALL';
+      recordFailures?: boolean;
+    },
+  ): Promise<{
+    swapCount: number;
+    transferCount: number;
+    failedChunks: number;
+    failedRanges: LogChunkFailure[];
+    succeededBlocks: number;
+    missedBlocks: number;
+    droppedLogs: number;
+  }> {
     if (!this.activeToken || toBlock < fromBlock) {
-      return { swapCount: 0, transferCount: 0 };
+      return {
+        swapCount: 0,
+        transferCount: 0,
+        failedChunks: 0,
+        failedRanges: [],
+        succeededBlocks: 0,
+        missedBlocks: 0,
+        droppedLogs: 0,
+      };
     }
+    const isBackfill = options?.isBackfill ?? false;
+    const expectedSeq = options?.expectedSeq ?? this.selectionSeq;
+    const onlyStream = options?.onlyStream ?? 'ALL';
+    const recordFailures = options?.recordFailures ?? true;
     const chainId = this.activeToken.chainId;
-    const targetAddr = this.activeToken.address;
+    const tokenSnap = this.activeToken;
+    const targetAddr = tokenSnap.address;
     const poolAddrs = this.pools.slice(0, 6).map((p) => p.address);
+    const maxChunk = chainId === 56 ? 90 : 30;
+    const totalSpan = toBlock - fromBlock + 1;
+
+    const emptyRes = {
+      logs: [] as RawRpcLog[],
+      endpoint: '',
+      chunksScanned: 0,
+      failedChunks: 0,
+      failedRanges: [] as LogChunkFailure[],
+      totalBlocksRequested: 0,
+      missedBlockCount: 0,
+    };
 
     const [transferLogsRes, swapLogsRes] = await Promise.all([
-      getLogsPaged(
-        chainId,
-        {
-          address: targetAddr,
-          topics: [EVENT_TOPICS.ERC20_TRANSFER],
-          fromBlock,
-          toBlock,
-        },
-        this.activeToken.chainId === 56 ? 90 : 30,
-      ),
-      poolAddrs.length > 0
-        ? getLogsPaged(
+      onlyStream === 'SWAP'
+        ? Promise.resolve(emptyRes)
+        : getLogsPaged(
+            chainId,
+            {
+              address: targetAddr,
+              topics: [EVENT_TOPICS.ERC20_TRANSFER],
+              fromBlock,
+              toBlock,
+            },
+            maxChunk,
+          ),
+      onlyStream === 'TRANSFER' || poolAddrs.length === 0
+        ? Promise.resolve(emptyRes)
+        : getLogsPaged(
             chainId,
             {
               address: poolAddrs,
@@ -668,121 +1134,310 @@ export class WfiTracker {
               fromBlock,
               toBlock,
             },
-            this.activeToken.chainId === 56 ? 90 : 30,
-          )
-        : Promise.resolve({ logs: [] as RawRpcLog[], endpoint: '', chunksScanned: 0, failedChunks: 0 }),
+            maxChunk,
+          ),
     ]);
+
+    if (expectedSeq !== this.selectionSeq || this.activeToken?.address !== tokenSnap.address) {
+      return {
+        swapCount: 0,
+        transferCount: 0,
+        failedChunks: 0,
+        failedRanges: [],
+        succeededBlocks: 0,
+        missedBlocks: 0,
+        droppedLogs: 0,
+      };
+    }
+
+    const totalFailedChunks = transferLogsRes.failedChunks + swapLogsRes.failedChunks;
+    const allFailedRanges = [...transferLogsRes.failedRanges, ...swapLogsRes.failedRanges];
+    if (recordFailures) {
+      if (transferLogsRes.failedRanges.length > 0) {
+        this.recordMissedRanges(isBackfill ? 'BACKFILL' : 'TRANSFER', transferLogsRes.failedRanges);
+      } else if (onlyStream === 'ALL' || onlyStream === 'TRANSFER') {
+        this.removeResolvedRange('TRANSFER', fromBlock, toBlock);
+      }
+      if (swapLogsRes.failedRanges.length > 0) {
+        this.recordMissedRanges(isBackfill ? 'BACKFILL' : 'SWAP', swapLogsRes.failedRanges);
+      } else if (onlyStream === 'ALL' || onlyStream === 'SWAP') {
+        this.removeResolvedRange('SWAP', fromBlock, toBlock);
+      }
+      if (isBackfill && totalFailedChunks === 0 && onlyStream === 'ALL') {
+        this.removeResolvedRange('BACKFILL', fromBlock, toBlock);
+      }
+    }
+    this.failedChunks += totalFailedChunks;
+
+    const missedBlocks = this.countUniqueBlocks(allFailedRanges);
+    const succeededBlocks = Math.max(0, totalSpan - missedBlocks);
+
+    // Prefetch all unique block timestamps in bounded parallel batches before decoding
+    const blockNumsToPrefetch: number[] = [];
+    for (const l of swapLogsRes.logs) {
+      blockNumsToPrefetch.push(Number(BigInt(l.blockNumber)));
+    }
+    for (const l of transferLogsRes.logs) {
+      blockNumsToPrefetch.push(Number(BigInt(l.blockNumber)));
+    }
+    await prefetchBlockTimestamps(chainId, blockNumsToPrefetch, 6);
+    if (expectedSeq !== this.selectionSeq || this.activeToken?.address !== tokenSnap.address) {
+      return {
+        swapCount: 0,
+        transferCount: 0,
+        failedChunks: totalFailedChunks,
+        failedRanges: allFailedRanges,
+        succeededBlocks,
+        missedBlocks,
+        droppedLogs: 0,
+      };
+    }
+
+    // Prefetch ALL unique swap tx.from initiators (SQLite cache first, then batched JSON-RPC — NO 25-tx cap!)
+    const uniqueSwapTxHashes = Array.from(
+      new Set(swapLogsRes.logs.map((l) => l.transactionHash.toLowerCase()).filter(Boolean)),
+    );
+    if (uniqueSwapTxHashes.length > 0) {
+      const dbTxHits = queryTransactionsByHashes(chainId, uniqueSwapTxHashes);
+      for (const [h, info] of dbTxHits.entries()) {
+        this.txCache.set(h, info);
+      }
+      await prefetchTransactionsByHash(chainId, uniqueSwapTxHashes, this.txCache, 20, 6);
+    }
+    if (expectedSeq !== this.selectionSeq || this.activeToken?.address !== tokenSnap.address) {
+      return {
+        swapCount: 0,
+        transferCount: 0,
+        failedChunks: totalFailedChunks,
+        failedRanges: allFailedRanges,
+        succeededBlocks,
+        missedBlocks,
+        droppedLogs: 0,
+      };
+    }
+
+    // Prefetch real Binance 1m quote prices for all non-stablecoin swap pools in this block range
+    const quoteTsBySymbol = new Map<string, number[]>();
+    for (const log of swapLogsRes.logs) {
+      const pool = this.poolsByAddress.get(normalizeAddress(log.address));
+      const derived = derivePoolQuoteInfo(pool, tokenSnap.address);
+      if (isStablecoinQuote(chainId, derived.quoteAddress, derived.quoteSymbol)) {
+        continue;
+      }
+      const bnSym = resolveQuoteBinanceSymbol(derived.quoteAddress, derived.quoteSymbol);
+      if (bnSym) {
+        const list = quoteTsBySymbol.get(bnSym) ?? [];
+        const bn = Number(BigInt(log.blockNumber));
+        const tsGuess = Date.now();
+        // Use exact cached block timestamp when available (prefetched right above)
+        list.push(bn > 0 ? await this.getCachedBlockTsSafe(chainId, bn, tsGuess) : tsGuess);
+        quoteTsBySymbol.set(bnSym, list);
+      }
+    }
+    if (quoteTsBySymbol.size > 0) {
+      await Promise.all(
+        Array.from(quoteTsBySymbol.entries()).map(([sym, tsList]) =>
+          prefetchBinanceMinutePrices(sym, tsList),
+        ),
+      );
+    }
+
+    const pricingCtx = {
+      ohlcv: this.ohlcv,
+      ohlcvMaxDeltaMs: getTimeframeSeconds(this.timeframe) * 1000,
+      isLiveEvent: false,
+    };
 
     let swapCount = 0;
     let transferCount = 0;
-    let initiatorLookups = 0;
+    let droppedLogs = 0;
 
-    // Decode Swaps FIRST so swapTxSet flags related ERC20 Transfer events cleanly
-    for (const log of swapLogsRes.logs.slice(-250)) {
-      const decoded = await decodeRawLogToEvents(
-        log,
-        chainId,
-        this.activeToken,
-        this.poolsByAddress,
-        this.knownPoolSet,
-        this.txCache,
-        this.swapTxSet,
-        source,
-        confirmationStatus,
-        initiatorLookups < 25,
-      );
-      if (decoded.initiatorResolved) {
-        initiatorLookups += 1;
+    // Decode ALL Swap logs (no .slice(-250) truncation, no 25-tx initiator cap)
+    for (const log of swapLogsRes.logs) {
+      if (expectedSeq !== this.selectionSeq) {
+        break;
       }
-      if (decoded.swap) {
-        const inserted = insertSwapEvent(decoded.swap);
-        if (inserted) {
-          swapCount += 1;
-          upsertTransaction(
-            chainId,
-            decoded.swap.txHash,
-            decoded.swap.blockNumber,
-            decoded.swap.txIndex,
-            this.txCache.get(decoded.swap.txHash)?.from ?? null,
-            decoded.swap.poolAddress,
-            decoded.swap.timestamp,
-            source,
-          );
-        } else {
-          this.duplicatesPrevented += 1;
+      try {
+        const decoded = await decodeRawLogToEvents(
+          log,
+          chainId,
+          tokenSnap,
+          this.poolsByAddress,
+          this.knownPoolSet,
+          this.txCache,
+          this.swapTxSet,
+          source,
+          confirmationStatus,
+          true,
+          undefined,
+          pricingCtx,
+        );
+        if (decoded.swap) {
+          const txInfo = this.txCache.get(decoded.swap.txHash);
+          if (txInfo?.from) {
+            upsertTransaction(
+              chainId,
+              decoded.swap.txHash,
+              decoded.swap.blockNumber,
+              decoded.swap.txIndex,
+              txInfo.from,
+              txInfo.to ?? decoded.swap.poolAddress,
+              decoded.swap.timestamp,
+              source,
+            );
+          }
+          const inserted = insertSwapEvent(decoded.swap);
+          if (inserted) {
+            swapCount += 1;
+          } else {
+            this.duplicatesPrevented += 1;
+            if (txInfo?.from) {
+              updateSwapWalletAttribution(chainId, decoded.swap.txHash, txInfo.from);
+            }
+          }
         }
+      } catch (err) {
+        droppedLogs += 1;
+        this.droppedLogsCount += 1;
+        console.error('[WFI] Swap log decode/insert error:', log.transactionHash, err);
       }
     }
 
-    for (const log of transferLogsRes.logs.slice(-250)) {
-      const decoded = await decodeRawLogToEvents(
-        log,
-        chainId,
-        this.activeToken,
-        this.poolsByAddress,
-        this.knownPoolSet,
-        this.txCache,
-        this.swapTxSet,
-        source,
-        confirmationStatus,
-        false,
-      );
-      if (decoded.transfer) {
-        const inserted = insertTransferEvent(decoded.transfer);
-        if (inserted) {
-          transferCount += 1;
-        } else {
-          this.duplicatesPrevented += 1;
+    // Decode ALL Transfer logs (no .slice(-250) truncation)
+    for (const log of transferLogsRes.logs) {
+      if (expectedSeq !== this.selectionSeq) {
+        break;
+      }
+      try {
+        const decoded = await decodeRawLogToEvents(
+          log,
+          chainId,
+          tokenSnap,
+          this.poolsByAddress,
+          this.knownPoolSet,
+          this.txCache,
+          this.swapTxSet,
+          source,
+          confirmationStatus,
+          false,
+          undefined,
+          pricingCtx,
+        );
+        if (decoded.transfer) {
+          const inserted = insertTransferEvent(decoded.transfer);
+          if (inserted) {
+            transferCount += 1;
+          } else {
+            this.duplicatesPrevented += 1;
+          }
         }
+      } catch (err) {
+        droppedLogs += 1;
+        this.droppedLogsCount += 1;
+        console.error('[WFI] Transfer log decode/insert error:', log.transactionHash, err);
       }
     }
 
-    return { swapCount, transferCount };
+    return {
+      swapCount,
+      transferCount,
+      failedChunks: totalFailedChunks,
+      failedRanges: allFailedRanges,
+      succeededBlocks,
+      missedBlocks,
+      droppedLogs,
+    };
+  }
+
+  private async getCachedBlockTsSafe(
+    chainId: SupportedChainId,
+    blockNumber: number,
+    fallback: number,
+  ): Promise<number> {
+    try {
+      const { getBlockTimestampMs } = await import('./rpc.ts');
+      return await getBlockTimestampMs(chainId, blockNumber);
+    } catch {
+      return fallback;
+    }
   }
 
   private async handleLiveLog(log: RawRpcLog, endpoint: string): Promise<void> {
     if (!this.activeToken) {
       return;
     }
-    const decoded = await decodeRawLogToEvents(
-      log,
-      this.activeToken.chainId,
-      this.activeToken,
-      this.poolsByAddress,
-      this.knownPoolSet,
-      this.txCache,
-      this.swapTxSet,
-      `WSS ${endpoint}`,
-      'LIVE_UNCONFIRMED',
-      true,
-      Date.now(),
-    );
-
-    if (decoded.swap) {
-      const inserted = insertSwapEvent(decoded.swap);
-      if (inserted) {
-        void resolveEntityType(
-          this.activeToken.chainId,
-          decoded.swap.walletAddress,
-          this.knownPoolSet,
-          decoded.swap.timestamp,
-          true,
-        );
-        this.emit('swap:new', decoded.swap);
-        this.scheduleSnapshotBroadcast();
-      } else {
-        this.duplicatesPrevented += 1;
-      }
-    } else if (decoded.transfer) {
-      const inserted = insertTransferEvent(decoded.transfer);
-      if (inserted) {
-        if (!decoded.transfer.isSwapRelated) {
-          this.emit('transfer:new', decoded.transfer);
+    try {
+      const liveTs = Date.now();
+      const livePool = this.poolsByAddress.get(normalizeAddress(log.address));
+      if (livePool) {
+        const derived = derivePoolQuoteInfo(livePool, this.activeToken.address);
+        if (!isStablecoinQuote(this.activeToken.chainId, derived.quoteAddress, derived.quoteSymbol)) {
+          const bnSym = resolveQuoteBinanceSymbol(derived.quoteAddress, derived.quoteSymbol);
+          if (bnSym) {
+            await prefetchBinanceMinutePrices(bnSym, [liveTs]);
+          }
         }
-        this.scheduleSnapshotBroadcast();
-      } else {
-        this.duplicatesPrevented += 1;
       }
+      const decoded = await decodeRawLogToEvents(
+        log,
+        this.activeToken.chainId,
+        this.activeToken,
+        this.poolsByAddress,
+        this.knownPoolSet,
+        this.txCache,
+        this.swapTxSet,
+        `WSS ${endpoint}`,
+        'LIVE_UNCONFIRMED',
+        true,
+        liveTs,
+        { ohlcv: this.ohlcv, ohlcvMaxDeltaMs: getTimeframeSeconds(this.timeframe) * 1000, isLiveEvent: true },
+      );
+
+      if (decoded.swap) {
+        const txInfo = this.txCache.get(decoded.swap.txHash);
+        if (txInfo?.from) {
+          upsertTransaction(
+            this.activeToken.chainId,
+            decoded.swap.txHash,
+            decoded.swap.blockNumber,
+            decoded.swap.txIndex,
+            txInfo.from,
+            txInfo.to ?? decoded.swap.poolAddress,
+            decoded.swap.timestamp,
+            `WSS ${endpoint}`,
+          );
+        }
+        const inserted = insertSwapEvent(decoded.swap);
+        if (inserted) {
+          void resolveEntityType(
+            this.activeToken.chainId,
+            decoded.swap.walletAddress,
+            this.knownPoolSet,
+            decoded.swap.timestamp,
+            true,
+          );
+          this.emit('swap:new', decoded.swap);
+          this.scheduleSnapshotBroadcast();
+        } else {
+          this.duplicatesPrevented += 1;
+          if (txInfo?.from) {
+            updateSwapWalletAttribution(this.activeToken.chainId, decoded.swap.txHash, txInfo.from);
+          }
+        }
+      } else if (decoded.transfer) {
+        const inserted = insertTransferEvent(decoded.transfer);
+        if (inserted) {
+          if (!decoded.transfer.isSwapRelated) {
+            this.emit('transfer:new', decoded.transfer);
+          }
+          this.scheduleSnapshotBroadcast();
+        } else {
+          this.duplicatesPrevented += 1;
+        }
+      }
+    } catch (err) {
+      this.droppedLogsCount += 1;
+      console.error('[WFI] Live log decode/insert error:', log.transactionHash, err);
     }
   }
 
@@ -790,13 +1445,70 @@ export class WfiTracker {
     if (!this.activeToken || toBlock < fromBlock) {
       return;
     }
-    const cappedFrom = Math.max(fromBlock, toBlock - 50);
-    const count = toBlock - cappedFrom + 1;
-    this.scanStatus = `Eksik bloklar tamamlanıyor (#${cappedFrom} → #${toBlock})...`;
-    await this.scanBlockRange(cappedFrom, toBlock, 'CONFIRMED', 'Backfill RPC eth_getLogs');
-    this.backfilledBlocks += count;
-    this.scanStatus = `Eksik blok tamamlama bitti (${count} blok). Canlı takip aktif.`;
-    this.scheduleSnapshotBroadcast();
+    this.backfillQueue.push({ fromBlock, toBlock, seq: this.selectionSeq });
+    if (this.backfillInFlight) {
+      return;
+    }
+    this.backfillInFlight = true;
+    try {
+      while (this.backfillQueue.length > 0) {
+        const job = this.backfillQueue.shift()!;
+        if (job.seq !== this.selectionSeq || !this.activeToken || job.toBlock < job.fromBlock) {
+          continue;
+        }
+        const batchSpan = this.activeToken.chainId === 56 ? 120 : 40;
+        let cursor = job.fromBlock;
+        let jobSucceeded = 0;
+        let jobMissed = 0;
+        let jobFailedChunks = 0;
+        let jobDroppedLogs = 0;
+
+        while (cursor <= job.toBlock) {
+          if (job.seq !== this.selectionSeq || !this.activeToken) {
+            break;
+          }
+          const batchEnd = Math.min(cursor + batchSpan - 1, job.toBlock);
+          this.scanStatus = `Eksik bloklar tamamlanıyor (#${cursor} → #${batchEnd} / hedef #${job.toBlock})...`;
+          const res = await this.scanBlockRange(
+            cursor,
+            batchEnd,
+            'CONFIRMED',
+            'Backfill RPC eth_getLogs',
+            { isBackfill: true, expectedSeq: job.seq },
+          );
+          if (job.seq !== this.selectionSeq) {
+            break;
+          }
+          jobSucceeded += res.succeededBlocks;
+          jobMissed += res.missedBlocks;
+          jobFailedChunks += res.failedChunks;
+          jobDroppedLogs += res.droppedLogs;
+          this.backfilledBlocks += res.succeededBlocks;
+          cursor = batchEnd + 1;
+        }
+
+        if (job.seq === this.selectionSeq && this.activeToken) {
+          this.scanStatus =
+            jobMissed > 0 || jobDroppedLogs > 0
+              ? `Eksik blok tamamlama kısmi (${jobSucceeded} başarılı, ${jobMissed} eksik blok, ${jobFailedChunks} başarısız parça, ${jobDroppedLogs} düşen log).`
+              : `Eksik blok tamamlama bitti (${jobSucceeded} blok kurtarıldı). Canlı takip aktif.`;
+          upsertCheckpoint(
+            this.activeToken.chainId,
+            this.activeToken.address,
+            this.lastProcessedBlock ?? job.toBlock,
+            null,
+            this.scannedRangeStart,
+            this.scannedRangeEnd,
+            this.reorgEvents,
+            this.duplicatesPrevented,
+            this.backfilledBlocks,
+          );
+          this.scheduleSnapshotBroadcast();
+        }
+      }
+    } finally {
+      this.backfillInFlight = false;
+    }
   }
 
   private async refreshTopWalletBalances(): Promise<void> {
@@ -831,8 +1543,8 @@ export class WfiTracker {
     if (!this.activeToken) {
       return;
     }
-    const swaps = querySwaps(this.activeToken.chainId, this.activeToken.address, 600);
-    const transfers = queryTransfers(this.activeToken.chainId, this.activeToken.address, 600);
+    const swaps = querySwaps(this.activeToken.chainId, this.activeToken.address, 1500);
+    const transfers = queryTransfers(this.activeToken.chainId, this.activeToken.address, 1500);
     const dyn = computeDynamicWhaleThreshold(this.activeToken, swaps, transfers, this.knownPoolSet);
     this.whaleThresholdTokens = dyn.thresholdTokens;
     this.whaleThresholdBasis = dyn.basis;
@@ -857,6 +1569,7 @@ export class WfiTracker {
       binanceTrades: this.binance.getAllTrades(),
       wallets: this.walletRows,
       whaleThresholdTokens: this.whaleThresholdTokens,
+      timeframe: this.timeframe,
     });
 
     const { series } = buildIndicatorSeries({
@@ -879,8 +1592,11 @@ export class WfiTracker {
       timeframe: this.timeframe,
       series,
       swaps,
+      transfers,
       binanceTrades: this.binance.getAllTrades(),
       anomalies: this.anomalies,
+      wallets: this.walletRows,
+      whaleThresholdTokens: this.whaleThresholdTokens,
     });
     saveSignalsAndAnomalies(this.activeToken.chainId, this.activeToken.address, this.timeframe, this.signals, this.anomalies);
   }
@@ -1012,14 +1728,21 @@ export class WfiTracker {
       return { status: 'PASS', evidence: `Doğrulanmış: ${buys} ALIM, ${sells} SATIM, ${swaps.length - classified.length} UNKNOWN.` };
     });
 
-    await runOne('T5', 'Gerçek cüzdan keşfi', 'SQLite wallets + wallet_metrics', async () => {
+    await runOne('T5', 'Gerçek cüzdan keşfi', 'SQLite wallets + wallet_metrics + tx.from', async () => {
       if (this.walletRows.length === 0) {
         return { status: 'LIMITED', evidence: 'Henüz keşfedilen cüzdan kaydı yok.' };
       }
+      const cov = querySwapInitiatorCoverage(token.chainId, token.address);
       const eoaCount = this.walletRows.filter((w) => w.entityType === 'EOA_CANDIDATE').length;
+      if (cov.unresolvedSwaps > 0) {
+        return {
+          status: 'LIMITED',
+          evidence: `${this.walletRows.length} adres keşfedildi (${eoaCount} EOA adayı). Uyarı: ${cov.unresolvedSwaps}/${cov.totalSwaps} swap için tx.from çözümlenemedi (${cov.unresolvedTxHashes} benzersiz tx).`,
+        };
+      }
       return {
         status: 'PASS',
-        evidence: `${this.walletRows.length} benzersiz adres keşfedildi (${eoaCount} EOA adayı; router/havuz ayrı tutuldu).`,
+        evidence: `${this.walletRows.length} benzersiz adres keşfedildi (${eoaCount} EOA adayı; router/havuz ayrı tutuldu). Swap tx.from kapsamı: ${cov.resolvedSwaps}/${cov.totalSwaps} (%100).`,
       };
     });
 
@@ -1038,15 +1761,28 @@ export class WfiTracker {
       };
     });
 
-    await runOne('T7', 'Cüzdan net akışını hesaplama', 'Analyzer Engine', async () => {
+    await runOne('T7', 'Cüzdan net akışını hesaplama', 'Analyzer Engine + Swap Pricing', async () => {
       const w = this.walletRows[0];
       if (!w) {
         return { status: 'LIMITED', evidence: 'Hesaplanacak cüzdan yok.' };
       }
       const diff = Math.abs((w.totalInflow - w.totalOutflow) - w.netFlow);
+      if (diff >= 1e-6) {
+        return {
+          status: 'FAIL',
+          evidence: `Net akış tutarsızlığı: ${w.address.slice(0, 10)}... diff=${diff}.`,
+        };
+      }
+      const pCov = querySwapPricingCoverage(token.chainId, token.address);
+      if (pCov.totalSwaps > 0 && pCov.unverifiedOrNullSwaps > 0) {
+        return {
+          status: 'LIMITED',
+          evidence: `${w.address.slice(0, 10)}...: giriş=${w.totalInflow.toFixed(4)}, çıkış=${w.totalOutflow.toFixed(4)}, net=${w.netFlow.toFixed(4)}. Uyarı: doğrulanmış tarihsel swap fiyatı=${pCov.verifiedPriceSwaps}/${pCov.totalSwaps}.`,
+        };
+      }
       return {
-        status: diff < 1e-6 ? 'PASS' : 'FAIL',
-        evidence: `${w.address.slice(0, 10)}...: giriş=${w.totalInflow.toFixed(4)}, çıkış=${w.totalOutflow.toFixed(4)}, net=${w.netFlow.toFixed(4)}.`,
+        status: 'PASS',
+        evidence: `${w.address.slice(0, 10)}...: giriş=${w.totalInflow.toFixed(4)}, çıkış=${w.totalOutflow.toFixed(4)}, net=${w.netFlow.toFixed(4)}. Tarihsel gerçekleşme fiyatı=${pCov.verifiedPriceSwaps}/${pCov.totalSwaps} (%100).`,
       };
     });
 
@@ -1111,9 +1847,26 @@ export class WfiTracker {
     });
 
     await runOne('T14', 'Eksik blokların tamamlanmasını kontrol etme', 'Checkpoint & Backfill Engine', async () => {
+      const missedCount = this.getMissedBlockCount();
+      if (this.lastProcessedBlock === null) {
+        return {
+          status: 'LIMITED',
+          evidence: 'Henüz işlenen blok kaydı yok.',
+        };
+      }
+      if (missedCount > 0 || this.droppedLogsCount > 0) {
+        const samples = this.missedRanges
+          .slice(0, 3)
+          .map((r) => `${r.stream}#${r.fromBlock}-${r.toBlock}`)
+          .join(', ');
+        return {
+          status: 'LIMITED',
+          evidence: `Eksik/kurtarılamayan blok=${missedCount}, başarısız parça=${this.failedChunks}, düşen log=${this.droppedLogsCount}, tamamlanan boşluk blokları=${this.backfilledBlocks}.${samples ? ` Örnek aralıklar: ${samples}.` : ''}`,
+        };
+      }
       return {
-        status: this.lastProcessedBlock !== null ? 'PASS' : 'LIMITED',
-        evidence: `Son işlenen blok=${this.lastProcessedBlock}, taranan aralık=${this.scannedRangeStart}–${this.scannedRangeEnd}, tamamlanan boşluk blokları=${this.backfilledBlocks}.`,
+        status: 'PASS',
+        evidence: `Son işlenen blok=${this.lastProcessedBlock}, taranan aralık=${this.scannedRangeStart}–${this.scannedRangeEnd}, eksik blok=0, düşen log=0, başarısız parça=${this.failedChunks}, tamamlanan boşluk blokları=${this.backfilledBlocks}.`,
       };
     });
 
@@ -1138,7 +1891,7 @@ export class WfiTracker {
         .get() as { cnt: number };
       return {
         status: 'PASS',
-        evidence: `parentHash doğrulaması ve removed=true işleyicisi aktif. Gerçekleşen canlı reorg sayısı=${this.reorgEvents}, REORGED işaretli swap=${row.cnt}.`,
+        evidence: `parentHash doğrulaması, removed=true işleyicisi, kanonik blok yeniden taraması ve REORGED → CONFIRMED koşullu upsert aktif. Canlı reorg=${this.reorgEvents}, REORGED swap=${row.cnt}.`,
       };
     });
 
