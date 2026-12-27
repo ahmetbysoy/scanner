@@ -9,6 +9,7 @@ interface HealthAndTestsPanelProps {
   normalization: NormalizationMeta;
   tests: TestResultItem[];
   onRunTests: () => Promise<void>;
+  runError?: string | null;
   onRetryGaps: () => Promise<void>;
   onRepairInitiators: () => Promise<void>;
   onRepairPrices: () => Promise<void>;
@@ -20,6 +21,7 @@ export function HealthAndTestsPanel({
   normalization,
   tests,
   onRunTests,
+  runError,
   onRetryGaps,
   onRepairInitiators,
   onRepairPrices,
@@ -100,6 +102,11 @@ export function HealthAndTestsPanel({
               <h2 className="text-[15px] font-semibold text-slate-100">
                 Veri Kaynakları Sağlık ve Bağlantı Durumu
               </h2>
+          {runError && (
+            <div className="mt-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-300">
+              {runError}
+            </div>
+          )}
               <p className="mt-0.5 text-[12px] text-slate-400">
                 Son blok: {ingestion.lastProcessedBlock ?? '—'} · Taranan aralık: {ingestion.scannedRangeStart ?? '—'}–{ingestion.scannedRangeEnd ?? '—'} · Reorg: {ingestion.reorgEvents} · Engellenen mükerrer: {ingestion.duplicatesPrevented} · Tamamlanan eksik blok: {ingestion.backfilledBlocks}
               </p>

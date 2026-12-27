@@ -85,6 +85,7 @@ export default function App() {
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [selectorLoading, setSelectorLoading] = useState(false);
   const [selectorError, setSelectorError] = useState<string | null>(null);
+  const [panelError, setPanelError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   const loadInitialState = useCallback(async () => {
@@ -133,7 +134,12 @@ export default function App() {
       setSelectorOpen(false);
       setActiveTab('chart');
     } catch (err) {
-      setSelectorError(err instanceof Error ? err.message : 'Token doğrulanamadı.');
+      const raw = err instanceof Error ? err.message : String(err);
+      // Ağ/RPC erişim hatasında kullanıcı dostu açıklama (ham 'fetch failed' yerine).
+      const friendly = /fetch failed|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|network/i.test(raw)
+        ? `Ağ hatası: blockchain RPC servislerine ulaşılamadı (${raw}). İnternet bağlantınızı kontrol edin veya .env dosyasında özel RPC (BSC_RPC_URL / ETH_RPC_URL) tanımlayın.`
+        : raw;
+      setSelectorError(friendly);
     } finally {
       setSelectorLoading(false);
     }
@@ -145,34 +151,59 @@ export default function App() {
   }
 
   async function handleScanEarlier(): Promise<void> {
-    const next = await scanEarlierHistoryApi();
-    setSnapshot(next);
-    setRefreshKey((k) => k + 1);
+    setPanelError(null);
+    try {
+      const next = await scanEarlierHistoryApi();
+      setSnapshot(next);
+      setRefreshKey((k) => k + 1);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Geçmiş tarama başarısız.');
+    }
   }
 
   async function handleRunTests(): Promise<void> {
-    const res = await runVerificationTestsApi();
-    setTests(res.tests);
-    const snap = await fetchSnapshot();
-    setSnapshot(snap);
+    setPanelError(null);
+    try {
+      const res = await runVerificationTestsApi();
+      setTests(res.tests);
+      const snap = await fetchSnapshot();
+      setSnapshot(snap);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Testler çalıştırılamadı.');
+    }
   }
 
   async function handleRetryMissedRanges(): Promise<void> {
-    const next = await retryMissedRangesApi();
-    setSnapshot(next);
-    setRefreshKey((k) => k + 1);
+    setPanelError(null);
+    try {
+      const next = await retryMissedRangesApi();
+      setSnapshot(next);
+      setRefreshKey((k) => k + 1);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Eksik blok yeniden denemesi başarısız.');
+    }
   }
 
   async function handleRepairInitiators(): Promise<void> {
-    const next = await repairSwapInitiatorsApi();
-    setSnapshot(next);
-    setRefreshKey((k) => k + 1);
+    setPanelError(null);
+    try {
+      const next = await repairSwapInitiatorsApi();
+      setSnapshot(next);
+      setRefreshKey((k) => k + 1);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'tx.from onarımı başarısız.');
+    }
   }
 
   async function handleRepairPrices(): Promise<void> {
-    const next = await repairSwapPricesApi();
-    setSnapshot(next);
-    setRefreshKey((k) => k + 1);
+    setPanelError(null);
+    try {
+      const next = await repairSwapPricesApi();
+      setSnapshot(next);
+      setRefreshKey((k) => k + 1);
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'Tarihsel fiyat onarımı başarısız.');
+    }
   }
 
   const activeChainId: SupportedChainId = snapshot.activeToken?.chainId ?? 56;
@@ -253,6 +284,7 @@ export default function App() {
               ingestion={snapshot.ingestion}
               normalization={snapshot.normalization}
               tests={tests}
+              runError={panelError}
               onRunTests={handleRunTests}
               onRetryGaps={handleRetryMissedRanges}
               onRepairInitiators={handleRepairInitiators}
