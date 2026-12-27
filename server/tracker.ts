@@ -52,6 +52,7 @@ import {
 import {
   getLogsPaged,
   getLatestBlockNumber,
+  getBlockByNumber,
   getRpcHealthList,
   prefetchBlockTimestamps,
   prefetchTransactionsByHash,
@@ -82,6 +83,14 @@ import {
 } from './analyzer.ts';
 import { buildIndicatorSeries } from './flowEngine.ts';
 import { detectAnomalies, generateSignals } from './signals.ts';
+import { runConfirmationSweep } from './confirmations.ts';
+import { resolveResumeFromBlock } from './resume.ts';
+import { runReorgScenario, runWhaleDetectionScenario } from './testScenarios.ts';
+import { applySignalLifecycle, type SignalEmissionState } from './signalLifecycle.ts';
+import { processPendingSignalOutcomes, saveSignalHistoryBatch } from './signalHistory.ts';
+import { AlarmNotifier } from './alarms.ts';
+import { evaluateDataQualityGate } from './dataQuality.ts';
+import { buildWalletScorecards } from './scorecard.ts';
 import {
   derivePoolQuoteInfo,
   isStablecoinQuote,
@@ -127,6 +136,15 @@ export class WfiTracker {
   private testResults: TestResultItem[] = [];
   private balanceRefreshInFlight = false;
   private selectionSeq = 0;
+  private confirmationSweepInFlight = false;
+  private lastConfirmationSweepHead: number | null = null;
+  private signalEmissionState: SignalEmissionState = new Map();
+  private dataQualityGate: { blocked: boolean; reasons: string[]; evaluatedAt: number } = {
+    blocked: false,
+    reasons: [],
+    evaluatedAt: 0,
+  };
+  private alarms = new AlarmNotifier();
 
   constructor() {
     getDatabase();
@@ -155,6 +173,8 @@ export class WfiTracker {
             this.backfilledBlocks,
           );
         }
+        // A3 — N blok derinliğine ulaşan LIVE_UNCONFIRMED olayları blockHash ile doğrula.
+        void this.sweepUnconfirmedConfirmations(head.blockNumber);
         this.emit('chain:head', head);
       },
       onLog: (log, endpoint) => {
@@ -304,6 +324,7 @@ export class WfiTracker {
       binanceDepth: this.binance.getDepth(),
       signals: this.signals,
       anomalies: this.anomalies,
+      dataQualityGate: this.dataQualityGate,
       sources: this.getAllSourcesHealth(),
       ingestion: {
         lastProcessedBlock: this.lastProcessedBlock,
@@ -348,6 +369,10 @@ export class WfiTracker {
       : queryRelationships(this.activeToken.chainId, this.activeToken.address);
   }
 
+  public getTimeframe(): TimeframeKey {
+    return this.timeframe;
+  }
+
   public getActiveToken(): TokenInfo | null {
     return this.activeToken;
   }
@@ -389,6 +414,8 @@ export class WfiTracker {
     this.relationships = [];
     this.anomalies = [];
     this.signals = [];
+    this.signalEmissionState.clear();
+    this.dataQualityGate = { blocked: false, reasons: [], evaluatedAt: 0 };
     this.pools = [];
     this.poolsByAddress.clear();
     this.knownPoolSet.clear();
@@ -519,6 +546,10 @@ export class WfiTracker {
     this.reorgEvents = cp?.reorgEvents ?? 0;
     this.duplicatesPrevented = cp?.duplicatesPrevented ?? 0;
     this.backfilledBlocks = cp?.backfilledBlocks ?? 0;
+    // A4 — son işlenen blok checkpoint'ten yüklenir (aşağıda devam noktası olarak kullanılır).
+    this.lastProcessedBlock = cp?.lastProcessedBlock ?? null;
+    this.scannedRangeStart = cp?.scannedRangeStart ?? null;
+    this.scannedRangeEnd = cp?.scannedRangeEnd ?? null;
 
     // 4. Start Binance Spot WS if verified
     if (bnVerify.verified && bnVerify.symbol) {
@@ -541,12 +572,31 @@ export class WfiTracker {
     }
     this.headBlock = head;
     const cfg = getChainConfigs()[params.chainId];
-    // Scan recent real blocks (~250 blocks on BSC ~12 min, ~80 blocks on ETH ~16 min) so initial load stays fast & rate-limit safe
-    const span = params.chainId === 56 ? 360 : 80;
-    const fromBlock = Math.max(0, head - span);
+    // A4 — Checkpoint'teki son bloktan devam; checkpoint yoksa varsayılan pencere
+    // (~250 blok BSC ~12 dk, ~80 blok ETH ~16 min) kalır. Kopukluk catch-up
+    // sınırını aşarsa kalan aralık eksik-blok kuyruğuna kaydedilir.
+    const resume = resolveResumeFromBlock({
+      checkpointLastBlock: cp?.lastProcessedBlock ?? null,
+      head,
+      defaultSpan: params.chainId === 56 ? 360 : 80,
+      maxCatchupBlocks: cfg.maxCatchupBlocks,
+    });
+    const fromBlock = resume.fromBlock;
     this.scannedRangeStart = fromBlock;
     this.scannedRangeEnd = head;
-    this.scanStatus = `Son ${span} blok taranıyor (#${fromBlock} → #${head})...`;
+    if (resume.missedRange) {
+      this.missedRanges.push({
+        fromBlock: resume.missedRange.fromBlock,
+        toBlock: resume.missedRange.toBlock,
+        stream: 'BACKFILL',
+        reason: 'Açılışta checkpoint catch-up sınırı aşıldı (eski bloklar eksik-blok kuyruğunda)',
+        attempts: 0,
+        recordedAt: Date.now(),
+      });
+    }
+    this.scanStatus = resume.resumedFromCheckpoint
+      ? `Checkpoint #${cp?.lastProcessedBlock}'ten devam ediliyor (#${fromBlock} → #${head})${resume.missedRange ? `; catch-up sınırı nedeniyle #${resume.missedRange.fromBlock}–#${resume.missedRange.toBlock} kuyruğa alındı` : ''}...`
+      : `Son ${head - fromBlock + 1} blok taranıyor (#${fromBlock} → #${head})...`;
 
     const initialScan = await this.scanBlockRange(
       fromBlock,
@@ -1441,6 +1491,51 @@ export class WfiTracker {
     }
   }
 
+  /**
+   * A3 — LIVE_UNCONFIRMED olayların N blok sonrası blockHash doğrulaması.
+   * Head'den finalityBlocks (env: WFI_CONFIRMATION_BLOCKS) blok geride kalan,
+   * block_hash'i kayıtlı satırlar için kanonik blok hash'ini RPC'den okur:
+   * eşleşme → CONFIRMED; eşleşmezme → REORGED + kanonik blok yeniden taranır.
+   */
+  private async sweepUnconfirmedConfirmations(headBlock: number): Promise<void> {
+    if (!this.activeToken || this.confirmationSweepInFlight) {
+      return;
+    }
+    if (this.lastConfirmationSweepHead !== null && headBlock <= this.lastConfirmationSweepHead) {
+      return;
+    }
+    const chainId = this.activeToken.chainId;
+    this.lastConfirmationSweepHead = headBlock;
+    this.confirmationSweepInFlight = true;
+    try {
+      const envDepth = Number((process.env.WFI_CONFIRMATION_BLOCKS ?? '').trim());
+      const depth = envDepth > 0 ? envDepth : getChainConfigs()[chainId].finalityBlocks;
+      const res = await runConfirmationSweep({
+        chainId,
+        headBlockNumber: headBlock,
+        confirmationDepth: depth,
+        getCanonicalBlockHash: async (blockNumber) => {
+          const block = await getBlockByNumber(chainId, blockNumber);
+          return block?.hash ?? null;
+        },
+        onReorg: (blockNumber, storedHash, canonicalHash) => {
+          this.reorgEvents += 1;
+          markBlockReorged(chainId, blockNumber);
+          this.scanStatus = `Blok hash doğrulamasında reorg bulundu (blok #${blockNumber}: kayıtlı ${storedHash.slice(0, 8)} ≠ kanonik ${canonicalHash.slice(0, 8)}). Olaylar REORGED işaretlendi ve kanonik blok yeniden taranıyor.`;
+          void this.backfillMissingBlocks(blockNumber, blockNumber);
+        },
+      });
+      if (res.confirmedRows > 0) {
+        this.scanStatus = `${res.confirmedRows} LIVE_UNCONFIRMED olay blockHash doğrulamasıyla CONFIRMED oldu (son doğrulanan blok #${res.maxVerifiedBlock}).`;
+        this.scheduleSnapshotBroadcast();
+      }
+    } catch (err) {
+      console.error('[WFI] Confirmation sweep error:', err);
+    } finally {
+      this.confirmationSweepInFlight = false;
+    }
+  }
+
   private async backfillMissingBlocks(fromBlock: number, toBlock: number): Promise<void> {
     if (!this.activeToken || toBlock < fromBlock) {
       return;
@@ -1587,7 +1682,43 @@ export class WfiTracker {
     });
     saveIndicatorSeries(this.activeToken.chainId, this.activeToken.address, this.timeframe, series);
 
-    this.signals = generateSignals({
+    // B4 — cüzdan karnesi: kayıtlı gerçek işlem fiyatı + sonraki mum kapanışları.
+    const scorecardCandles: Array<{ timestamp: number; close: number }> = [];
+    for (const p of series) {
+      if (p.close !== null && p.close > 0) {
+        scorecardCandles.push({ timestamp: p.timestamp, close: p.close });
+      }
+    }
+    const scorecards = buildWalletScorecards(
+      swaps,
+      scorecardCandles,
+      getTimeframeSeconds(this.timeframe) / 60 * 3,
+    );
+    for (const w of this.walletRows) {
+      const sc = scorecards.get(w.address);
+      if (sc) {
+        w.scorecard = sc;
+      }
+    }
+
+    // B6 — veri kalite kapısı: eksik blok / UNKNOWN oranı / bayat fiyat aşılırsa
+    // yeni sinyal üretilmez, gerekçe snapshot'ta gösterilir.
+    const nowMs = Date.now();
+    this.dataQualityGate = evaluateDataQualityGate({
+      missingBlockCount: this.getMissedBlockCount(),
+      windowSwapCount: swaps.length,
+      unknownSwapCount: swaps.filter((s) => s.side === 'UNKNOWN').length,
+      priceUpdatedAt: this.activeToken.priceUpdatedAt,
+      nowMs,
+    });
+
+    if (this.dataQualityGate.blocked) {
+      // Sinyal üretimi durduruldu; halen aktif (expiresAt'i geçmemiş) sinyaller kalır.
+      saveSignalsAndAnomalies(this.activeToken.chainId, this.activeToken.address, this.timeframe, this.signals, this.anomalies);
+      return;
+    }
+
+    const candidates = generateSignals({
       token: this.activeToken,
       timeframe: this.timeframe,
       series,
@@ -1598,6 +1729,26 @@ export class WfiTracker {
       wallets: this.walletRows,
       whaleThresholdTokens: this.whaleThresholdTokens,
     });
+    // A9 — pencere kapanışı + cooldown + gerçek sona erme: adaylar yalnız yeni
+    // KAPANMIŞ pencerede ve cooldown sonrası yayına girer; aktif sinyaller
+    // expiresAt'e kadar yaşar, sonra düşer.
+    const bucketMs = getTimeframeSeconds(this.timeframe) * 1000;
+    const lifecycle = applySignalLifecycle({
+      candidates,
+      previousActive: this.signals,
+      state: this.signalEmissionState,
+      nowMs,
+      cooldownMs: bucketMs * 2,
+    });
+    this.signals = lifecycle.active;
+    if (lifecycle.emitted.length > 0) {
+      // B2 — her emisyonu o anki girdileriyle geçmişe kaydet.
+      saveSignalHistoryBatch(this.activeToken.chainId, this.activeToken.address, lifecycle.emitted, nowMs);
+      // B5 — alarm değerlendirmesi (eşik + cooldown Telegram bildirimi).
+      void this.alarms.notifyEmittedSignals(this.activeToken, lifecycle.emitted, nowMs);
+      // B1/B2 — süresi dolan ufukların sonucunu işle.
+      void processPendingSignalOutcomes(this.activeToken.chainId, this.activeToken.address, this.timeframe);
+    }
     saveSignalsAndAnomalies(this.activeToken.chainId, this.activeToken.address, this.timeframe, this.signals, this.anomalies);
   }
 
@@ -1786,13 +1937,17 @@ export class WfiTracker {
       };
     });
 
-    await runOne('T8', 'Büyük cüzdan hareketini tespit etme', 'Dinamik Eşik & Anomaly Engine', async () => {
-      const big = this.anomalies.filter((a) => a.type === 'WHALE_MOVE' || a.type === 'LARGE_SELL');
-      return {
-        status: this.whaleThresholdTokens !== null ? 'PASS' : 'LIMITED',
-        evidence: `Dinamik eşik=${this.whaleThresholdTokens?.toFixed(2) ?? 'N/A'} ${token.symbol} · ${big.length} büyük hareket anomalisi kaydedildi.`,
-      };
-    });
+    await runOne('T8', 'Büyük cüzdan hareketini tespit etme', 'Dinamik Eşik & Anomaly Engine (kayıtlı veri senaryosu)', async () =>
+      runWhaleDetectionScenario({
+        token,
+        swaps,
+        transfers,
+        binanceTrades: bnTrades,
+        wallets: this.walletRows,
+        whaleThresholdTokens: this.whaleThresholdTokens,
+        liveBigMoveAnomalies: this.anomalies.filter((a) => a.type === 'WHALE_MOVE' || a.type === 'LARGE_SELL').length,
+      }),
+    );
 
     await runOne('T9', 'Binance Spot gerçek işlemlerini alma', 'Binance Spot Public REST/WS', async () => {
       if (!token.binanceVerified || !token.binanceSymbol) {
@@ -1884,16 +2039,15 @@ export class WfiTracker {
       };
     });
 
-    await runOne('T16', 'Block reorganization senaryosunu doğrulama', 'ParentHash Check & DB Status', async () => {
-      const db = getDatabase();
-      const row = db
-        .prepare(`SELECT COUNT(*) as cnt FROM swaps WHERE confirmation_status = 'REORGED'`)
-        .get() as { cnt: number };
-      return {
-        status: 'PASS',
-        evidence: `parentHash doğrulaması, removed=true işleyicisi, kanonik blok yeniden taraması ve REORGED → CONFIRMED koşullu upsert aktif. Canlı reorg=${this.reorgEvents}, REORGED swap=${row.cnt}.`,
-      };
-    });
+    await runOne('T16', 'Block reorganization senaryosunu doğrulama', 'Kayıtlı gerçek veri senaryosu (SQLite txn + rollback)', async () =>
+      runReorgScenario({
+        chainId: token.chainId,
+        tokenAddress: token.address,
+        swaps,
+        transfers,
+        liveReorgEvents: this.reorgEvents,
+      }),
+    );
 
     await runOne('T17', 'Eksik ve geçersiz verilerin indikatörde null korunması', 'Flow Engine Null Guard', async () => {
       const snap = this.getSnapshot();

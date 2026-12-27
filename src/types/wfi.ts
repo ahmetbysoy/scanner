@@ -27,6 +27,11 @@ export type WalletCategory =
 export type SignalState =
   | 'ALICI BASKISI'
   | 'SATICI BASKISI'
+  | 'DEX ALICI BASKISI'
+  | 'DEX SATICI BASKISI'
+  | 'BINANCE ALICI BASKISI'
+  | 'BINANCE SATICI BASKISI'
+  | 'DEX–CEX AYRIŞMASI'
   | 'SOĞURMA'
   | 'TÜKENME'
   | 'BİRİKİM'
@@ -44,6 +49,10 @@ export interface ChainConfig {
   dexScreenerChain: string;
   explorerUrl: string;
   blockTimeSec: number;
+  /** N blok sonrası blockHash kontrolüyle LIVE_UNCONFIRMED → CONFIRMED/REORGED geçişi. */
+  finalityBlocks: number;
+  /** Açılışta checkpoint'ten devam ederken en fazla taranacak blok sayısı (kopukluk sınırı). */
+  maxCatchupBlocks: number;
   rpcUrls: string[];
   wssUrls: string[];
   wrappedNativeAddress: string;
@@ -51,14 +60,6 @@ export interface ChainConfig {
   knownRouters: Record<string, string>;
   knownBridges: Record<string, string>;
   knownExchanges: Record<string, string>;
-}
-
-export interface TokenPreset {
-  chainId: SupportedChainId;
-  label: string;
-  address: string;
-  binanceSymbol: string;
-  note: string;
 }
 
 export interface TokenInfo {
@@ -103,6 +104,8 @@ export interface PoolInfo {
 export interface NormalizedSwapEvent {
   chainId: SupportedChainId;
   blockNumber: number;
+  /** Olayın ilk gözlendiği blok hash'i (reorg doğrulaması için). */
+  blockHash?: string | null;
   txHash: string;
   txIndex: number;
   logIndex: number;
@@ -125,6 +128,8 @@ export interface NormalizedSwapEvent {
 export interface NormalizedTransferEvent {
   chainId: SupportedChainId;
   blockNumber: number;
+  /** Olayın ilk gözlendiği blok hash'i (reorg doğrulaması için). */
+  blockHash?: string | null;
   txHash: string;
   txIndex: number;
   logIndex: number;
@@ -210,6 +215,14 @@ export interface WalletMetricRow {
   pnlNote: string;
   dataReliability: 'YÜKSEK' | 'ORTA' | 'DÜŞÜK';
   updatedAt: number;
+  /** B4 — cüzdan karnesi: alım/satım sonrası fiyat performansı (örneklem sayılarıyla). */
+  scorecard?: {
+    avgReturnAfterBuysPct: number | null;
+    avgReturnAfterSellsPct: number | null;
+    buySampleCount: number;
+    sellSampleCount: number;
+    horizonMinutes: number;
+  };
 }
 
 export interface WalletHistoryResponse {
@@ -281,6 +294,10 @@ export interface SignalEventItem {
   relatedWallets: string[];
   relatedTxHashes: string[];
   timeframe: TimeframeKey;
+  /** A9 — üretildiği kapanmış pencere kimliği (emisyon denetimi). */
+  windowKey?: string;
+  /** A9 — gerçek sona erme zamanı (ms); bu zamandan sonra sinyal düşer. */
+  expiresAt?: number;
 }
 
 export interface AnomalyEventItem {
@@ -398,6 +415,8 @@ export interface TrackerSnapshot {
   binanceDepth: BinanceDepthSnapshot | null;
   signals: SignalEventItem[];
   anomalies: AnomalyEventItem[];
+  /** B6 — veri kalite kapısı sonucu (blokluysa sinyal üretilmez, gerekçesi burada). */
+  dataQualityGate: { blocked: boolean; reasons: string[]; evaluatedAt: number };
   sources: DataSourceHealth[];
   ingestion: {
     lastProcessedBlock: number | null;

@@ -213,6 +213,7 @@ export async function decodeRawLogToEvents(
       transfer: {
         chainId,
         blockNumber,
+        blockHash: log.blockHash ? log.blockHash.toLowerCase() : null,
         txHash,
         txIndex,
         logIndex,
@@ -250,6 +251,7 @@ export async function decodeRawLogToEvents(
         transfer: {
           chainId,
           blockNumber,
+          blockHash: log.blockHash ? log.blockHash.toLowerCase() : null,
           txHash,
           txIndex,
           logIndex,
@@ -375,6 +377,7 @@ export async function decodeRawLogToEvents(
       swap: {
         chainId,
         blockNumber,
+        blockHash: log.blockHash ? log.blockHash.toLowerCase() : null,
         txHash,
         txIndex,
         logIndex,

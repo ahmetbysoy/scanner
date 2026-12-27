@@ -7,11 +7,16 @@ import { createServer as createViteServer } from 'vite';
 import { createApiRouter } from './server/routes.ts';
 import { closeDatabase } from './server/db.ts';
 import { WfiTracker } from './server/tracker.ts';
+import { createSecurityMiddleware, readSecurityConfigFromEnv } from './server/security.ts';
 
 async function bootstrap(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
+
+  // A11 — POST uçları için token koruması + IP başına rate limit
+  // (WFI_API_TOKEN / WFI_RATE_LIMIT_PER_MIN env'leri ile ayarlanır).
+  app.use('/api', createSecurityMiddleware(readSecurityConfigFromEnv()));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -52,18 +57,12 @@ async function bootstrap(): Promise<void> {
   }
 
   const port = Number(process.env.PORT ?? 3000);
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`[WFI] Server listening on http://localhost:${port}`);
-    // Pre-initialize default verified mainnet token (CAKE on BSC + CAKEUSDT) in background so first load is immediately real live data
-    void tracker
-      .selectToken({
-        chainId: 56,
-        contractAddress: '0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82',
-        binanceSymbol: 'CAKEUSDT',
-      })
-      .catch((err) => {
-        console.error('[WFI] Initial real token load error:', err instanceof Error ? err.message : String(err));
-      });
+  // A11 — varsayılan 127.0.0.1 (yalnız yerel); dış erişim için HOST env ile
+  // 0.0.0.0 açıkça istenir. A12 — açılışta sabit token YÜKLENMEZ; adresi
+  // kullanıcı girer (TokenSelectorModal).
+  const host = (process.env.HOST ?? '127.0.0.1').trim();
+  server.listen(port, host, () => {
+    console.log(`[WFI] Server listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
   });
 
   const shutdown = (): void => {

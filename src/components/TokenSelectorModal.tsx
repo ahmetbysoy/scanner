@@ -1,12 +1,11 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { X, Loader2, Search, ChevronDown, ChevronUp, ArrowRight, RefreshCw } from 'lucide-react';
-import type { PublicTokenSearchResult, SupportedChainId, TokenPreset } from '../types/wfi.ts';
+import type { PublicTokenSearchResult, SupportedChainId } from '../types/wfi.ts';
 import { fetchTrendingTokensApi, searchPublicTokensApi } from '../services/api.ts';
 import { formatPriceHonest, formatUsdHonest, shortenAddress } from '../utils/format.ts';
 
 interface TokenSelectorModalProps {
   open: boolean;
-  presets: TokenPreset[];
   isSubmitting: boolean;
   errorText: string | null;
   onClose: () => void;
@@ -26,7 +25,6 @@ function formatCleanAddress(addr: string): string {
 
 export function TokenSelectorModal({
   open,
-  presets,
   isSubmitting,
   errorText,
   onClose,
@@ -107,14 +105,6 @@ export function TokenSelectorModal({
     });
   }
 
-  async function handlePickPreset(p: TokenPreset): Promise<void> {
-    await onSubmit({
-      chainId: p.chainId,
-      contractAddress: p.address,
-      binanceSymbol: p.binanceSymbol || undefined,
-    });
-  }
-
   async function handleManualSubmit(e: FormEvent<HTMLFormElement>): Promise<void> {
     e.preventDefault();
     await onSubmit({
@@ -125,8 +115,6 @@ export function TokenSelectorModal({
     });
   }
 
-  const filteredPresets =
-    chainFilter === null ? presets : presets.filter((p) => p.chainId === chainFilter);
   const filteredTrending =
     chainFilter === null ? trending : trending.filter((t) => t.chainId === chainFilter);
 
@@ -348,37 +336,10 @@ export function TokenSelectorModal({
             </section>
           )}
 
-          {/* Quick-pick Verified Presets */}
+          {/* A12 — sabit preset listesi kaldırıldı; token adresini kullanıcı girer. */}
           {query.trim().length < 2 && (
             <>
-              <section>
-                <div className="mb-2 text-[11px] font-medium text-slate-400">
-                  Doğrulanmış Popüler Coinler
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {filteredPresets.map((preset) => (
-                    <button
-                      key={`${preset.chainId}-${preset.address}`}
-                      type="button"
-                      disabled={isSubmitting}
-                      onClick={() => handlePickPreset(preset)}
-                      className="flex min-h-[52px] cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-left transition-colors hover:border-sky-500/50 hover:bg-slate-800/80 disabled:opacity-50"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-[13px] font-medium text-slate-100">
-                          {preset.label.split(' (')[0]}
-                        </div>
-                        <div className="font-mono-num mt-0.5 truncate text-[11px] text-slate-400">
-                          {preset.chainId === 56 ? 'BSC (56)' : 'ETH (1)'} · {preset.binanceSymbol}
-                        </div>
-                      </div>
-                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                    </button>
-                  ))}
-                </div>
-              </section>
-
-              {/* Live Public Trending */}
+          {/* Live Public Trending */}
               <section>
                 <div className="mb-1 text-[11px] font-medium text-slate-400">
                   Anlık Hareketli Tokenlar (DEX Screener)

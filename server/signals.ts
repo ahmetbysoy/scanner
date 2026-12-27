@@ -10,6 +10,7 @@ import type {
   WalletMetricRow,
 } from '../src/types/wfi.ts';
 import { getTimeframeSeconds } from './config.ts';
+import { assignSignalWindowMetadata, closedWindowEndMs } from './signalLifecycle.ts';
 
 export interface SignalWindowConfig {
   timeframe: TimeframeKey;
@@ -403,8 +404,14 @@ export function generateSignals(params: {
     series: allSeries,
     nowMs: now,
   });
-  const { config, windowStartMs, windowEndMs, anchoredToLatestEvent } = bounds;
+  const { config, windowStartMs, windowEndMs: rawWindowEndMs, anchoredToLatestEvent } = bounds;
   const { bucketMs } = config;
+
+  // A9 — pencere kapanışı: sinyaller yalnız KAPANMIŞ mumlardan üretilir.
+  // Şu anda oluşan mum (now'a kadar açık olan bucket) pencereye alınmaz; böylece
+  // kayan pencere aynı sinyali sürekli yeniden üretmez. Kayıtlı/geçmiş veride
+  // tüm mumlar kapalı olduğundan filtre etkisizdir.
+  const windowEndMs = Math.min(rawWindowEndMs, closedWindowEndMs(now, bucketMs));
 
   // Strictly slice EVERY input to the active timeframe window
   const windowSeries = allSeries.filter(
@@ -492,107 +499,71 @@ export function generateSignals(params: {
       timeframe,
     });
   } else {
-    // Buyer / Seller Pressure — only blend DEX & Binance when BOTH are sufficient AND temporally overlap in this window
+    // A8 — DEX ve Binance dengesizliği AYRI sinyaller olarak değerlendirilir;
+    // iki kaynak düz ortalama ile tek sinyale indirgenmez.
     const dexImbalance = dexSufficient ? (totalDexBuy - totalDexSell) / totalDexVol : null;
     const bnImbalance = bnSufficient ? (totalBnBuy - totalBnSell) / totalBnVol : null;
-    const sourcesOverlap = dexSufficient && bnSufficient && overlapBuckets.length >= 1;
 
-    let primaryImbalance: number;
-    let sourceBasis: string;
-    if (sourcesOverlap && dexImbalance !== null && bnImbalance !== null) {
-      primaryImbalance = (dexImbalance + bnImbalance) / 2;
-      sourceBasis = `DEX + Binance ortak (${overlapBuckets.length} kesişen mum)`;
-    } else if (dexImbalance !== null && bnImbalance !== null) {
-      // Both exist but do NOT overlap in time — prefer the one covering more of the window instead of mixing disjoint windows
-      if (dexSpanPct >= bnSpanPct) {
-        primaryImbalance = dexImbalance;
-        sourceBasis = `Yalnızca DEX (Binance ile zaman kesişimi yok)`;
-      } else {
-        primaryImbalance = bnImbalance;
-        sourceBasis = `Yalnızca Binance Spot (DEX ile zaman kesişimi yok)`;
-      }
-    } else if (dexImbalance !== null) {
-      primaryImbalance = dexImbalance;
-      sourceBasis = `Yalnızca DEX (Binance pencere verisi yetersiz: ${windowBinanceTrades.length}/${config.minBinanceTrades})`;
-    } else {
-      primaryImbalance = bnImbalance ?? 0;
-      sourceBasis = `Yalnızca Binance Spot (DEX pencere verisi yetersiz: ${windowSwaps.length}/${config.minDexSwaps})`;
-    }
-
-    const bestCoverage = sourcesOverlap
-      ? Math.min(dexSpanPct, bnSpanPct)
-      : sourceBasis.startsWith('Yalnızca DEX')
-        ? dexSpanPct
-        : bnSpanPct;
-    const pressureReliability: SignalEventItem['reliability'] =
-      sourcesOverlap && bestCoverage >= 60 && windowSwaps.length >= config.minDexSwaps * 2 && windowBinanceTrades.length >= config.minBinanceTrades * 2
+    const dexPressureReliability: SignalEventItem['reliability'] =
+      dexSufficient && dexSpanPct >= 60 && windowSwaps.length >= config.minDexSwaps * 2
         ? 'YÜKSEK'
-        : bestCoverage >= 35
+        : dexSpanPct >= 35
+          ? 'ORTA'
+          : 'DÜŞÜK';
+    const bnPressureReliability: SignalEventItem['reliability'] =
+      bnSufficient && bnSpanPct >= 60 && windowBinanceTrades.length >= config.minBinanceTrades * 2
+        ? 'YÜKSEK'
+        : bnSpanPct >= 35
           ? 'ORTA'
           : 'DÜŞÜK';
 
-    const pressureMetrics: Record<string, number | string | null> = {
-      windowLabel: config.windowLabel,
-      sourceBasis,
-      dexSwapCount: windowSwaps.length,
-      binanceTradeCount: windowBinanceTrades.length,
-      overlapBuckets: overlapBuckets.length,
-      dexCoveragePct: dexSpanPct,
-      binanceCoveragePct: bnSpanPct,
-      dexImbalancePct: dexImbalance !== null ? Number((dexImbalance * 100).toFixed(1)) : null,
-      binanceImbalancePct: bnImbalance !== null ? Number((bnImbalance * 100).toFixed(1)) : null,
-      combinedImbalancePct: Number((primaryImbalance * 100).toFixed(1)),
-      priceChangePct: recentPriceChangePct !== null ? Number(recentPriceChangePct.toFixed(2)) : null,
-    };
-
-    const pressureStart =
-      onChainBuckets[0]?.timestamp ?? binanceBuckets[0]?.timestamp ?? windowStartMs;
-
-    if (primaryImbalance >= 0.22) {
-      const relatedSwaps = windowSwaps.filter((s) => s.side === 'BUY').slice(0, 4);
+    // 1) DEX (zincir üstü) dengesizliği — kendi eşiğiyle.
+    if (dexImbalance !== null && Math.abs(dexImbalance) >= 0.22) {
+      const isBuy = dexImbalance > 0;
+      const relatedSwaps = windowSwaps.filter((s) => s.side === (isBuy ? 'BUY' : 'SELL')).slice(0, 4);
       signals.push({
-        id: `sig-buy-pressure-${timeframe}`,
-        state: 'ALICI BASKISI',
-        title: `Alıcı agresörlüğünde belirgin üstünlük (${config.windowLabel})`,
-        triggerCondition: `${config.windowLabel} penceresinde dengesizlik ≥ +%22 (${sourceBasis}).`,
-        evidenceSummary: `DEX alım: ${totalDexBuy.toFixed(2)} vs satım: ${totalDexSell.toFixed(2)} ${token.symbol} (${windowSwaps.length} swap) · Binance alım: ${totalBnBuy.toFixed(2)} vs satım: ${totalBnSell.toFixed(2)} (${windowBinanceTrades.length} aggTrade).`,
-        metricsUsed: pressureMetrics,
-        startedAt: pressureStart,
-        expiryCondition: 'Pencere dengesizliği +%10 altına indiğinde veya satım hacmi alımı geçtiğinde sona erer.',
-        reliability: pressureReliability,
+        id: `sig-dex-imbalance-${timeframe}`,
+        state: isBuy ? 'DEX ALICI BASKISI' : 'DEX SATICI BASKISI',
+        title: `Zincir üstü (DEX) akış dengesizliği — ${isBuy ? 'alım' : 'satım'} önde (${config.windowLabel})`,
+        triggerCondition: `${config.windowLabel} penceresinde DEX dengesizliği ${isBuy ? '≥ +%22' : '≤ -%22'} (yalnız DEX verisi; min ${config.minDexSwaps} swap).`,
+        evidenceSummary: `DEX alım: ${totalDexBuy.toFixed(2)} vs satım: ${totalDexSell.toFixed(2)} ${token.symbol} (${windowSwaps.length} swap, dengesizlik ${(dexImbalance * 100).toFixed(1)}%). Binance bu sinyale karıştırılmadı.`,
+        metricsUsed: {
+          windowLabel: config.windowLabel,
+          sourceBasis: 'Yalnızca DEX (zincir üstü)',
+          dexSwapCount: windowSwaps.length,
+          dexCoveragePct: dexSpanPct,
+          dexImbalancePct: Number((dexImbalance * 100).toFixed(1)),
+          priceChangePct: recentPriceChangePct !== null ? Number(recentPriceChangePct.toFixed(2)) : null,
+        },
+        startedAt: onChainBuckets[0]?.timestamp ?? windowStartMs,
+        expiryCondition: 'Pencere DEX dengesizliği +%10/-%10 bandına döndüğünde sona erer.',
+        reliability: dexPressureReliability,
         dataCoverageNote: coverageNote,
         relatedWallets: relatedSwaps.map((s) => s.walletAddress),
         relatedTxHashes: relatedSwaps.map((s) => s.txHash),
         timeframe,
       });
-    } else if (primaryImbalance <= -0.22) {
-      const relatedSwaps = windowSwaps.filter((s) => s.side === 'SELL').slice(0, 4);
+    }
+
+    // 2) Binance Spot agresör dengesizliği — kendi eşiğiyle.
+    if (bnImbalance !== null && Math.abs(bnImbalance) >= 0.22) {
+      const isBuy = bnImbalance > 0;
       signals.push({
-        id: `sig-sell-pressure-${timeframe}`,
-        state: 'SATICI BASKISI',
-        title: `Satıcı agresörlüğünde belirgin üstünlük (${config.windowLabel})`,
-        triggerCondition: `${config.windowLabel} penceresinde dengesizlik ≤ -%22 (${sourceBasis}).`,
-        evidenceSummary: `DEX alım: ${totalDexBuy.toFixed(2)} vs satım: ${totalDexSell.toFixed(2)} ${token.symbol} (${windowSwaps.length} swap) · Binance alım: ${totalBnBuy.toFixed(2)} vs satım: ${totalBnSell.toFixed(2)} (${windowBinanceTrades.length} aggTrade).`,
-        metricsUsed: pressureMetrics,
-        startedAt: pressureStart,
-        expiryCondition: 'Pencere dengesizliği -%10 üzerine çıktığında veya alım hacmi baskınlaştığında sona erer.',
-        reliability: pressureReliability,
-        dataCoverageNote: coverageNote,
-        relatedWallets: relatedSwaps.map((s) => s.walletAddress),
-        relatedTxHashes: relatedSwaps.map((s) => s.txHash),
-        timeframe,
-      });
-    } else {
-      signals.push({
-        id: `sig-squeeze-${timeframe}`,
-        state: 'SIKIŞMA',
-        title: `Dengeli akış / kararsız bant (${config.windowLabel})`,
-        triggerCondition: `${config.windowLabel} penceresinde dengesizlik -%22 ile +%22 arasında (${sourceBasis}).`,
-        evidenceSummary: `DEX delta: ${(totalDexBuy - totalDexSell).toFixed(2)} ${token.symbol} (${dexImbalance !== null ? `${(dexImbalance * 100).toFixed(1)}%` : 'yetersiz'}) · Binance delta: ${(totalBnBuy - totalBnSell).toFixed(2)} (${bnImbalance !== null ? `${(bnImbalance * 100).toFixed(1)}%` : 'yetersiz'}).`,
-        metricsUsed: pressureMetrics,
-        startedAt: pressureStart,
-        expiryCondition: 'Alım veya satım dengesizliği ±%22 eşiğinin dışına çıktığında sona erer.',
-        reliability: pressureReliability,
+        id: `sig-bn-imbalance-${timeframe}`,
+        state: isBuy ? 'BINANCE ALICI BASKISI' : 'BINANCE SATICI BASKISI',
+        title: `Binance Spot agresör dengesizliği — ${isBuy ? 'alıcı' : 'satıcı'} önde (${config.windowLabel})`,
+        triggerCondition: `${config.windowLabel} penceresinde Binance aggTrade dengesizliği ${isBuy ? '≥ +%22' : '≤ -%22'} (yalnız Binance verisi; min ${config.minBinanceTrades} aggTrade).`,
+        evidenceSummary: `Binance alım: ${totalBnBuy.toFixed(2)} vs satım: ${totalBnSell.toFixed(2)} ${token.symbol} (${windowBinanceTrades.length} aggTrade, dengesizlik ${(bnImbalance * 100).toFixed(1)}%). DEX bu sinyale karıştırılmadı.`,
+        metricsUsed: {
+          windowLabel: config.windowLabel,
+          sourceBasis: 'Yalnızca Binance Spot',
+          binanceTradeCount: windowBinanceTrades.length,
+          binanceCoveragePct: bnSpanPct,
+          binanceImbalancePct: Number((bnImbalance * 100).toFixed(1)),
+        },
+        startedAt: binanceBuckets[0]?.timestamp ?? windowStartMs,
+        expiryCondition: 'Pencere Binance dengesizliği +%10/-%10 bandına döndüğünde sona erer.',
+        reliability: bnPressureReliability,
         dataCoverageNote: coverageNote,
         relatedWallets: [],
         relatedTxHashes: [],
@@ -600,53 +571,56 @@ export function generateSignals(params: {
       });
     }
 
-    // Absorption / Exhaustion check (price-flow divergence strictly inside window)
-    if (recentPriceChangePct !== null && dexImbalance !== null) {
-      if (recentPriceChangePct <= -0.5 && dexImbalance >= 0.15) {
-        const buySwaps = windowSwaps.filter((s) => s.side === 'BUY').slice(0, 3);
-        signals.push({
-          id: `sig-absorption-${timeframe}`,
-          state: 'SOĞURMA',
-          title: `Fiyat düşerken zincir üstü alım artışı (${config.windowLabel})`,
-          triggerCondition: `${config.windowLabel} fiyat değişimi ≤ -%0.5 iken DEX alım dengesizliği ≥ +%15 (min ${config.minDexSwaps} swap).`,
-          evidenceSummary: `Pencere fiyatı ${recentPriceChangePct.toFixed(2)}% değişirken DEX alımları +%${(dexImbalance * 100).toFixed(1)} önde (${windowSwaps.length} swap).`,
-          metricsUsed: {
-            windowLabel: config.windowLabel,
-            priceChangePct: Number(recentPriceChangePct.toFixed(2)),
-            dexImbalancePct: Number((dexImbalance * 100).toFixed(1)),
-            dexSwapCount: windowSwaps.length,
-          },
-          startedAt: priceBuckets[0]?.timestamp ?? windowStartMs,
-          expiryCondition: 'Fiyat toparlandığında veya DEX alım baskısı kaybolduğunda sona erer.',
-          reliability: dexSpanPct >= 50 && windowSwaps.length >= config.minDexSwaps * 2 ? 'ORTA' : 'DÜŞÜK',
-          dataCoverageNote: coverageNote,
-          relatedWallets: buySwaps.map((s) => s.walletAddress),
-          relatedTxHashes: buySwaps.map((s) => s.txHash),
-          timeframe,
-        });
-      } else if (recentPriceChangePct >= 0.5 && dexImbalance <= -0.15) {
-        const sellSwaps = windowSwaps.filter((s) => s.side === 'SELL').slice(0, 3);
-        signals.push({
-          id: `sig-exhaustion-${timeframe}`,
-          state: 'TÜKENME',
-          title: `Fiyat yükselirken zincir üstü satış artışı (${config.windowLabel})`,
-          triggerCondition: `${config.windowLabel} fiyat değişimi ≥ +%0.5 iken DEX satım dengesizliği ≤ -%15 (min ${config.minDexSwaps} swap).`,
-          evidenceSummary: `Pencere fiyatı +${recentPriceChangePct.toFixed(2)}% değişirken DEX satışları %${(dexImbalance * 100).toFixed(1)} önde (${windowSwaps.length} swap).`,
-          metricsUsed: {
-            windowLabel: config.windowLabel,
-            priceChangePct: Number(recentPriceChangePct.toFixed(2)),
-            dexImbalancePct: Number((dexImbalance * 100).toFixed(1)),
-            dexSwapCount: windowSwaps.length,
-          },
-          startedAt: priceBuckets[0]?.timestamp ?? windowStartMs,
-          expiryCondition: 'Fiyat geri çekildiğinde veya alım hacmi satışları karşıladığında sona erer.',
-          reliability: dexSpanPct >= 50 && windowSwaps.length >= config.minDexSwaps * 2 ? 'ORTA' : 'DÜŞÜK',
-          dataCoverageNote: coverageNote,
-          relatedWallets: sellSwaps.map((s) => s.walletAddress),
-          relatedTxHashes: sellSwaps.map((s) => s.txHash),
-          timeframe,
-        });
-      }
+    // 3) DEX ↔ Binance ayrışması — zıt yönlerde belirgin fark varsa ayrı sinyal.
+    if (dexImbalance !== null && bnImbalance !== null && Math.sign(dexImbalance) !== Math.sign(bnImbalance) && Math.abs(dexImbalance - bnImbalance) >= 0.35) {
+      const dexLeads = Math.abs(dexImbalance) > Math.abs(bnImbalance);
+      signals.push({
+        id: `sig-cex-dex-divergence-${timeframe}`,
+        state: 'DEX–CEX AYRIŞMASI',
+        title: `Zincir üstü ve borsa agresör yönü ayrışıyor (${config.windowLabel})`,
+        triggerCondition: `DEX dengesizliği ile Binance dengesizliği zıt yönlü ve aralarındaki fark ≥ %35.`,
+        evidenceSummary: `DEX: ${(dexImbalance * 100).toFixed(1)}% (${windowSwaps.length} swap) · Binance: ${(bnImbalance * 100).toFixed(1)}% (${windowBinanceTrades.length} aggTrade). ${dexLeads ? 'Zincir üstü akış daha belirgin.' : 'Borsa agresörü daha belirgin.'}`,
+        metricsUsed: {
+          windowLabel: config.windowLabel,
+          dexImbalancePct: Number((dexImbalance * 100).toFixed(1)),
+          binanceImbalancePct: Number((bnImbalance * 100).toFixed(1)),
+          divergencePct: Number((Math.abs(dexImbalance - bnImbalance) * 100).toFixed(1)),
+          dexCoveragePct: dexSpanPct,
+          binanceCoveragePct: bnSpanPct,
+        },
+        startedAt: Math.min(onChainBuckets[0]?.timestamp ?? Number.MAX_SAFE_INTEGER, binanceBuckets[0]?.timestamp ?? Number.MAX_SAFE_INTEGER) === Number.MAX_SAFE_INTEGER ? windowStartMs : Math.min(onChainBuckets[0]?.timestamp ?? Number.MAX_SAFE_INTEGER, binanceBuckets[0]?.timestamp ?? Number.MAX_SAFE_INTEGER),
+        expiryCondition: 'İki kaynağın dengesizliği aynı yöne döndüğünde veya fark %15 altına indiğinde sona erer.',
+        reliability: dexSpanPct >= 50 && bnSpanPct >= 50 ? 'ORTA' : 'DÜŞÜK',
+        dataCoverageNote: coverageNote,
+        relatedWallets: [],
+        relatedTxHashes: [],
+        timeframe,
+      });
+    }
+
+    // 4) Yeterli veri var ama iki kaynak da nötr bantta → sıkışma.
+    if (dexImbalance !== null && Math.abs(dexImbalance) < 0.22 && bnImbalance !== null && Math.abs(bnImbalance) < 0.22) {
+      signals.push({
+        id: `sig-squeeze-${timeframe}`,
+        state: 'SIKIŞMA',
+        title: `Dengeli akış / kararsız bant (${config.windowLabel})`,
+        triggerCondition: `${config.windowLabel} penceresinde DEX ve Binance dengesizlikleri de ±%22 bandı içinde.`,
+        evidenceSummary: `DEX: ${(dexImbalance * 100).toFixed(1)}% (${windowSwaps.length} swap) · Binance: ${(bnImbalance * 100).toFixed(1)}% (${windowBinanceTrades.length} aggTrade).`,
+        metricsUsed: {
+          windowLabel: config.windowLabel,
+          dexImbalancePct: Number((dexImbalance * 100).toFixed(1)),
+          binanceImbalancePct: Number((bnImbalance * 100).toFixed(1)),
+          dexCoveragePct: dexSpanPct,
+          binanceCoveragePct: bnSpanPct,
+        },
+        startedAt: onChainBuckets[0]?.timestamp ?? binanceBuckets[0]?.timestamp ?? windowStartMs,
+        expiryCondition: 'Alım veya satım dengesizliği ±%22 eşiğinin dışına çıktığında sona erer.',
+        reliability: dexSpanPct >= 50 && bnSpanPct >= 50 ? 'ORTA' : 'DÜŞÜK',
+        dataCoverageNote: coverageNote,
+        relatedWallets: [],
+        relatedTxHashes: [],
+        timeframe,
+      });
     }
   }
 
@@ -864,5 +838,5 @@ export function generateSignals(params: {
     });
   }
 
-  return signals;
+  return assignSignalWindowMetadata(signals, { timeframe, windowEndMs });
 }
