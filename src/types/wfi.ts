@@ -46,6 +46,8 @@ export interface ChainConfig {
   blockTimeSec: number;
   /** N blok sonrası blockHash kontrolüyle LIVE_UNCONFIRMED → CONFIRMED/REORGED geçişi. */
   finalityBlocks: number;
+  /** Açılışta checkpoint'ten devam ederken en fazla taranacak blok sayısı (kopukluk sınırı). */
+  maxCatchupBlocks: number;
   rpcUrls: string[];
   wssUrls: string[];
   wrappedNativeAddress: string;

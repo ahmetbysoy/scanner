@@ -10,7 +10,8 @@ import 'dotenv/config';
 import type { SupportedChainId, TokenInfo } from '../src/types/wfi.ts';
 import { closeDatabase, getDatabase, querySwaps, queryTransfers } from '../server/db.ts';
 import { computeDynamicWhaleThreshold } from '../server/analyzer.ts';
-import { runConfirmationSweepScenario, runReorgScenario, runWhaleDetectionScenario } from '../server/testScenarios.ts';
+import { runConfirmationSweepScenario, runReorgScenario, runWhaleDetectionScenario, runCheckpointResumeScenario } from '../server/testScenarios.ts';
+import { getChainConfigs } from '../server/config.ts';
 
 async function main(): Promise<void> {
   const db = getDatabase();
@@ -95,6 +96,18 @@ async function main(): Promise<void> {
     console.log(`A3: [${a3.status}] ${a3.evidence}`);
     if (a3.status === 'FAIL') failures++;
     if (a3.status === 'PASS') passes++;
+
+    // A4 — açılışta checkpoint'ten devam senaryosu
+    const cfg = getChainConfigs()[token.chainId];
+    const a4 = runCheckpointResumeScenario({
+      chainId: token.chainId,
+      tokenAddress: token.address,
+      defaultSpan: token.chainId === 56 ? 360 : 80,
+      maxCatchupBlocks: cfg.maxCatchupBlocks,
+    });
+    console.log(`A4: [${a4.status}] ${a4.evidence}`);
+    if (a4.status === 'FAIL') failures++;
+    if (a4.status === 'PASS') passes++;
   }
 
   console.log(`\nSonuç: ${failures === 0 ? 'FAIL yok' : `${failures} FAIL`}, ${passes} PASS senaryo.`);

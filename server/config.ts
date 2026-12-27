@@ -30,6 +30,7 @@ export function getChainConfigs(): Record<SupportedChainId, ChainConfig> {
       explorerUrl: 'https://bscscan.com',
       blockTimeSec: 3,
       finalityBlocks: 15,
+      maxCatchupBlocks: 2160,
       rpcUrls: [
         ...(bscCustomRpc ? [bscCustomRpc] : []),
         'https://bsc-rpc.publicnode.com',
@@ -80,6 +81,7 @@ export function getChainConfigs(): Record<SupportedChainId, ChainConfig> {
       explorerUrl: 'https://etherscan.io',
       blockTimeSec: 12,
       finalityBlocks: 12,
+      maxCatchupBlocks: 240,
       rpcUrls: [
         ...(ethCustomRpc ? [ethCustomRpc] : []),
         'https://ethereum-rpc.publicnode.com',

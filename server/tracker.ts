@@ -84,6 +84,7 @@ import {
 import { buildIndicatorSeries } from './flowEngine.ts';
 import { detectAnomalies, generateSignals } from './signals.ts';
 import { runConfirmationSweep } from './confirmations.ts';
+import { resolveResumeFromBlock } from './resume.ts';
 import { runReorgScenario, runWhaleDetectionScenario } from './testScenarios.ts';
 import {
   derivePoolQuoteInfo,
@@ -526,6 +527,10 @@ export class WfiTracker {
     this.reorgEvents = cp?.reorgEvents ?? 0;
     this.duplicatesPrevented = cp?.duplicatesPrevented ?? 0;
     this.backfilledBlocks = cp?.backfilledBlocks ?? 0;
+    // A4 — son işlenen blok checkpoint'ten yüklenir (aşağıda devam noktası olarak kullanılır).
+    this.lastProcessedBlock = cp?.lastProcessedBlock ?? null;
+    this.scannedRangeStart = cp?.scannedRangeStart ?? null;
+    this.scannedRangeEnd = cp?.scannedRangeEnd ?? null;
 
     // 4. Start Binance Spot WS if verified
     if (bnVerify.verified && bnVerify.symbol) {
@@ -548,12 +553,31 @@ export class WfiTracker {
     }
     this.headBlock = head;
     const cfg = getChainConfigs()[params.chainId];
-    // Scan recent real blocks (~250 blocks on BSC ~12 min, ~80 blocks on ETH ~16 min) so initial load stays fast & rate-limit safe
-    const span = params.chainId === 56 ? 360 : 80;
-    const fromBlock = Math.max(0, head - span);
+    // A4 — Checkpoint'teki son bloktan devam; checkpoint yoksa varsayılan pencere
+    // (~250 blok BSC ~12 dk, ~80 blok ETH ~16 min) kalır. Kopukluk catch-up
+    // sınırını aşarsa kalan aralık eksik-blok kuyruğuna kaydedilir.
+    const resume = resolveResumeFromBlock({
+      checkpointLastBlock: cp?.lastProcessedBlock ?? null,
+      head,
+      defaultSpan: params.chainId === 56 ? 360 : 80,
+      maxCatchupBlocks: cfg.maxCatchupBlocks,
+    });
+    const fromBlock = resume.fromBlock;
     this.scannedRangeStart = fromBlock;
     this.scannedRangeEnd = head;
-    this.scanStatus = `Son ${span} blok taranıyor (#${fromBlock} → #${head})...`;
+    if (resume.missedRange) {
+      this.missedRanges.push({
+        fromBlock: resume.missedRange.fromBlock,
+        toBlock: resume.missedRange.toBlock,
+        stream: 'BACKFILL',
+        reason: 'Açılışta checkpoint catch-up sınırı aşıldı (eski bloklar eksik-blok kuyruğunda)',
+        attempts: 0,
+        recordedAt: Date.now(),
+      });
+    }
+    this.scanStatus = resume.resumedFromCheckpoint
+      ? `Checkpoint #${cp?.lastProcessedBlock}'ten devam ediliyor (#${fromBlock} → #${head})${resume.missedRange ? `; catch-up sınırı nedeniyle #${resume.missedRange.fromBlock}–#${resume.missedRange.toBlock} kuyruğa alındı` : ''}...`
+      : `Son ${head - fromBlock + 1} blok taranıyor (#${fromBlock} → #${head})...`;
 
     const initialScan = await this.scanBlockRange(
       fromBlock,

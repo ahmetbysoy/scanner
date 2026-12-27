@@ -16,6 +16,7 @@ import {
 } from './db.ts';
 import { detectAnomalies } from './signals.ts';
 import { runConfirmationSweep } from './confirmations.ts';
+import { resolveResumeFromBlock } from './resume.ts';
 
 export type ScenarioOutcome = { status: TestResultItem['status']; evidence: string };
 
@@ -324,6 +325,90 @@ export async function runConfirmationSweepScenario(params: {
   return {
     status: 'PASS',
     evidence: `Gerçek LIVE_UNCONFIRMED kayıt (blok #${blockNumber}, ${txHash.slice(0, 12)}...) ile: ${steps.join(' | ')} | 5) ROLLBACK → orijinal LIVE_UNCONFIRMED korundu.`,
+  };
+}
+
+/**
+ * A4 — Açılışta checkpoint'ten devam kararı.
+ * Kayıtlı GERÇEK checkpoint satırı (ingestion_checkpoints) üzerinden
+ * resolveResumeFromBlock'ün (tracker açılış taramasının kullandığı karar
+ * fonksiyonu) tüm yollarını doğrular:
+ *   1) checkpoint head'in gerisinde → son bloktan devam (from = last + 1)
+ *   2) kopukluk catch-up sınırını aşarsa → sınırlı tarama + missedRange
+ *   3) checkpoint yok → varsayılan pencere (head - defaultSpan)
+ *   4) checkpoint güncel (last ≥ head) → varsayılan pencere (WS canlı izler)
+ */
+export function runCheckpointResumeScenario(params: {
+  chainId: SupportedChainId;
+  tokenAddress: string;
+  defaultSpan: number;
+  maxCatchupBlocks: number;
+}): ScenarioOutcome {
+  const { chainId, tokenAddress, defaultSpan, maxCatchupBlocks } = params;
+  const db = getDatabase();
+  const cp = db
+    .prepare(`SELECT last_processed_block FROM ingestion_checkpoints WHERE chain_id = ? AND token_address = ?`)
+    .get(chainId, tokenAddress) as { last_processed_block: number | null } | undefined;
+  const lastBlock = cp ? (cp.last_processed_block === null ? null : Number(cp.last_processed_block)) : null;
+  if (lastBlock === null) {
+    return {
+      status: 'LIMITED',
+      evidence: 'Kayıtlı gerçek checkpoint (last_processed_block) yok; devam senaryosu çalıştırılamadı.',
+    };
+  }
+  const steps: string[] = [];
+
+  // 1) Küçük kopukluk → tam devam.
+  const head1 = lastBlock + 50;
+  const r1 = resolveResumeFromBlock({ checkpointLastBlock: lastBlock, head: head1, defaultSpan, maxCatchupBlocks });
+  if (!r1.resumedFromCheckpoint || r1.fromBlock !== lastBlock + 1 || r1.missedRange !== null) {
+    return {
+      status: 'FAIL',
+      evidence: `Checkpoint'ten devam edilmedi: from=${r1.fromBlock} (beklenen ${lastBlock + 1}), resumed=${r1.resumedFromCheckpoint}, missed=${JSON.stringify(r1.missedRange)}.`,
+    };
+  }
+  steps.push(`1) küçük kopukluk → from=#${r1.fromBlock} (son işlenen #${lastBlock} + 1, kanıt: kayıtlı checkpoint)`);
+
+  // 2) Büyük kopukluk → catch-up sınırı + kaçırılan aralık.
+  const head2 = lastBlock + maxCatchupBlocks + 100;
+  const r2 = resolveResumeFromBlock({ checkpointLastBlock: lastBlock, head: head2, defaultSpan, maxCatchupBlocks });
+  if (
+    !r2.resumedFromCheckpoint ||
+    r2.fromBlock !== head2 - maxCatchupBlocks + 1 ||
+    r2.missedRange === null ||
+    r2.missedRange.fromBlock !== lastBlock + 1 ||
+    r2.missedRange.toBlock !== r2.fromBlock - 1
+  ) {
+    return {
+      status: 'FAIL',
+      evidence: `Catch-up sınırı yolu hatalı: from=${r2.fromBlock} (beklenen ${head2 - maxCatchupBlocks + 1}), missed=${JSON.stringify(r2.missedRange)}.`,
+    };
+  }
+  steps.push(`2) büyük kopukluk → son ${maxCatchupBlocks} blok taranır, #${r2.missedRange.fromBlock}–#${r2.missedRange.toBlock} kuyruğa kaydedilir`);
+
+  // 3) Checkpoint yok → varsayılan pencere.
+  const r3 = resolveResumeFromBlock({ checkpointLastBlock: null, head: head1, defaultSpan, maxCatchupBlocks });
+  if (r3.resumedFromCheckpoint || r3.fromBlock !== Math.max(0, head1 - defaultSpan) || r3.missedRange !== null) {
+    return {
+      status: 'FAIL',
+      evidence: `Checkpoint yok yolu hatalı: from=${r3.fromBlock} (beklenen ${head1 - defaultSpan}), resumed=${r3.resumedFromCheckpoint}.`,
+    };
+  }
+  steps.push(`3) checkpoint yok → from=#${r3.fromBlock} (head − ${defaultSpan} varsayılan pencere)`);
+
+  // 4) Checkpoint güncel → varsayılan pencere (WS canlı izler).
+  const r4 = resolveResumeFromBlock({ checkpointLastBlock: lastBlock, head: lastBlock, defaultSpan, maxCatchupBlocks });
+  if (r4.resumedFromCheckpoint || r4.fromBlock !== Math.max(0, lastBlock - defaultSpan)) {
+    return {
+      status: 'FAIL',
+      evidence: `Güncel checkpoint yolu hatalı: from=${r4.fromBlock}, resumed=${r4.resumedFromCheckpoint}.`,
+    };
+  }
+  steps.push('4) checkpoint güncelse → varsayılan pencere (WS canlı izler)');
+
+  return {
+    status: 'PASS',
+    evidence: `Kayıtlı gerçek checkpoint (son işlenen blok #${lastBlock}) ile: ${steps.join(' | ')}.`,
   };
 }
 
