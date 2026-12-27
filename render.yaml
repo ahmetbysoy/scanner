@@ -1,0 +1,34 @@
+# Render Blueprint — tam stack (Express API + WebSocket + SQLite + RPC tracker)
+# Deploy: https://render.com/deploy?repo=https://github.com/ahmetbysoy/scanner
+# NOT: kalıcı disk Starter (ücretli) plan gerektirir; Free planda disk takılmaz
+# ve her yeniden başlatmada SQLite verisi sıfırlanır.
+services:
+  - type: web
+    name: scanner
+    runtime: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      # server.ts dist/ statik servis için NODE_ENV=production bekler
+      # (yoksa vite dev middleware çalışır)
+      - key: NODE_ENV
+        value: production
+      # Kalıcı disk /data'ya mount edilir; db.ts WFI_DB_PATH'i destekler
+      - key: WFI_DB_PATH
+        value: /data/wfi.sqlite
+      # POST uçları için zorunlu token — deploy sırasında sorulur (sync: false)
+      - key: WFI_API_TOKEN
+        sync: false
+      - key: WFI_RATE_LIMIT_PER_MIN
+        value: "120"
+      # Opsiyonel: RPC/borsa anahtarları (boşsa public uçlar kullanılır)
+      - key: BSC_RPC_URL
+        sync: false
+      - key: ETH_RPC_URL
+        sync: false
+    disk:
+      - name: wfi-data
+        mountPath: /data
+        sizeGB: 1

@@ -24,18 +24,54 @@ Build'de express sunucusu **hiç deploy edilmez**; sonuç:
 
 ## Seçenek A — Doğru çözüm: uzun süreçli host (önerilen)
 
-Render / Railway / Fly.io / VPS üzerinde:
+Repo bu yola hazır: `npm start` (`tsx server.ts`) express + WS + statik `dist/`
+birlikte sunar; Node sürümü `package.json` → `"engines": { "node": ">=22.13" }"`
+ile kilitli; SQLite yolu `WFI_DB_PATH` env'i ile volume'a yönlendirilebilir
+(`server/db.ts` destekler); `render.yaml` blueprint mevcut.
+
+### A1 — Render (tek tık)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render.svg)](https://render.com/deploy?repo=https://github.com/ahmetbysoy/scanner)
+
+Blueprint (`render.yaml`) şunları ayarlar: build `npm ci && npm run build`,
+start `npm start`, health check `/api/health`, **1 GB kalıcı disk** `/data`
+(→ `WFI_DB_PATH=/data/wfi.sqlite`), deploy sırasında `WFI_API_TOKEN` sorar.
+
+> ⚠️ Render'da kalıcı disk **Starter (ücretli ~$7/ay)** plan gerektirir.
+> Free planda disk takılamaz: uygulama çalışır ama her uykuya dalmada
+> SQLite sıfırlanır ve WS bağlantıları düşer.
+
+### A2 — Railway
+
+1. Repo'yu bağla (nixpacks, `engines`'ten Node 22+ seçer).
+2. Servise **Volume** ekle, mount point: `/data`.
+3. Env: `WFI_DB_PATH=/data/wfi.sqlite`, `WFI_API_TOKEN=…`,
+   `WFI_RATE_LIMIT_PER_MIN=120` (tavsiye).
+4. Start komutu otomatik: `npm start` (start script).
+
+### A3 — Fly.io
 
 ```bash
-npm install
-npm run build          # dist/ üretir
-HOST=0.0.0.0 PORT=3000 npm start   # tsx server.ts (express + ws + vite static)
+fly launch              # Node builder (Dockerfile'ı üretir)
+fly volumes create wfi_data --size 1
+fly secrets set WFI_API_TOKEN=… WFI_DB_PATH=/data/wfi.sqlite
+fly deploy
+```
+`fly.toml` içine `[mounts]` → `source="wfi_data" destination="/data"` ekle.
+
+### A4 — VPS
+
+```bash
+git clone https://github.com/ahmetbysoy/scanner && cd scanner
+npm ci && npm run build
+HOST=0.0.0.0 PORT=3000 npm start   # systemd/PM2 ile servis haline getirin
 ```
 
-Gereksinimler:
-- **Kalıcı disk** (SQLite için `./data` dizini) — örn. Render persistent disk,
-  Railway volume, Fly volume. Yoksa veriler her yeniden başlatmada sıfırlanır
-  (uygulama yine çalışır, geçmiş birikmez).
+### Ortak gereksinimler
+
+- **Kalıcı disk** (SQLite) — yoksa veriler her yeniden başlatmada sıfırlanır
+  (uygulama yine çalışır, geçmiş birikmez). **Supabase gerekmez**; yalnız
+  yönetilen DB istenirse ayrı bir iş (B seçeneğine evrilir).
 - Giden ağ erişimi (BSC/ETH RPC, Binance WS, DEX Screener …).
 - Opsiyonel env'ler: `.env.example` içinde (RPC URL'leri, `WFI_API_TOKEN`,
   `WFI_RATE_LIMIT_PER_MIN`, Telegram alarm, veri kalite kapısı sınırları).
