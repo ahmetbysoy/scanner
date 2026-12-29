@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { X, Loader2, Search, ChevronDown, ChevronUp, ArrowRight, RefreshCw } from 'lucide-react';
-import type { PublicTokenSearchResult, SupportedChainId } from '../types/wfi.ts';
-import { fetchTrendingTokensApi, searchPublicTokensApi } from '../services/api.ts';
+import type { PublicTokenSearchResult, RecordedTokenSummary, SupportedChainId } from '../types/wfi.ts';
+import { fetchRecordedTokensApi, fetchTrendingTokensApi, searchPublicTokensApi } from '../services/api.ts';
 import { formatPriceHonest, formatUsdHonest, shortenAddress } from '../utils/format.ts';
 
 interface TokenSelectorModalProps {
@@ -35,6 +35,7 @@ export function TokenSelectorModal({
   const [searchResults, setSearchResults] = useState<PublicTokenSearchResult[]>([]);
   const [searchWarning, setSearchWarning] = useState<string | null>(null);
   const [trending, setTrending] = useState<PublicTokenSearchResult[]>([]);
+  const [recorded, setRecorded] = useState<RecordedTokenSummary[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [localNotice, setLocalNotice] = useState<string | null>(null);
@@ -53,6 +54,10 @@ export function TokenSelectorModal({
     fetchTrendingTokensApi()
       .then((res) => setTrending(res))
       .finally(() => setTrendingLoading(false));
+    // Bu sunucuda kayıtlı GERÇEK tarama verisi olan tokenlar (offline ortamda tek kaynak)
+    fetchRecordedTokensApi()
+      .then((res) => setRecorded(res))
+      .catch(() => setRecorded([]));
   }, [open]);
 
   useEffect(() => {
@@ -112,6 +117,18 @@ export function TokenSelectorModal({
       contractAddress: contractAddress.trim(),
       binanceSymbol: binanceSymbol.trim() || undefined,
       poolAddress: poolAddress.trim() || undefined,
+    });
+  }
+
+  const filteredRecorded =
+    chainFilter === null ? recorded : recorded.filter((r) => r.chainId === chainFilter);
+
+  async function handlePickRecorded(r: RecordedTokenSummary): Promise<void> {
+    setLocalNotice(null);
+    await onSubmit({
+      chainId: r.chainId,
+      contractAddress: r.address,
+      binanceSymbol: r.binanceSymbol ?? undefined,
     });
   }
 
@@ -339,6 +356,44 @@ export function TokenSelectorModal({
           {/* A12 — sabit preset listesi kaldırıldı; token adresini kullanıcı girer. */}
           {query.trim().length < 2 && (
             <>
+          {/* Kayıtlı Coinler — bu sunucuda GERÇEK tarama verisi olan tokenlar */}
+          {filteredRecorded.length > 0 && (
+            <section className="mb-4">
+              <div className="mb-1 text-[11px] font-medium text-emerald-400">
+                Kayıtlı Coinler · bu sunucudaki gerçek veri ({filteredRecorded.length})
+              </div>
+              <div className="divide-y divide-slate-800/60">
+                {filteredRecorded.map((r) => (
+                  <button
+                    key={`${r.chainId}-${r.address}`}
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => void handlePickRecorded(r)}
+                    className="flex w-full items-center gap-3 py-2 text-left transition-colors hover:bg-slate-800/40 disabled:opacity-50"
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-[10px] font-bold text-emerald-300">
+                      {r.symbol.slice(0, 3).toUpperCase()}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] font-medium text-slate-100">
+                        {r.symbol} <span className="text-slate-500">· {r.name}</span>
+                      </span>
+                      <span className="block truncate text-[11px] text-slate-500">
+                        {r.swapCount} swap · {r.transferCount} transfer · {r.timeframeCount} zaman dilimi
+                        {r.binanceSymbol ? ` · ${r.binanceSymbol}` : ''}
+                      </span>
+                    </span>
+                    {r.priceUsd !== null && (
+                      <span className="shrink-0 text-[12px] text-slate-300">
+                        ${r.priceUsd.toFixed(4)}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
           {/* Live Public Trending */}
               <section>
                 <div className="mb-1 text-[11px] font-medium text-slate-400">

@@ -9,6 +9,7 @@ import type {
   WalletHistoryResponse,
   WalletMetricRow,
   WalletRelationshipEdge,
+  RecordedTokenSummary,
 } from '../types/wfi.ts';
 
 export interface MetaResponse {
@@ -61,6 +62,15 @@ export async function fetchTrendingTokensApi(): Promise<PublicTokenSearchResult[
     return [];
   }
   const data = (await res.json()) as { results: PublicTokenSearchResult[] };
+  return data.results ?? [];
+}
+
+export async function fetchRecordedTokensApi(): Promise<RecordedTokenSummary[]> {
+  const res = await fetch('/api/tokens/recorded');
+  if (!res.ok) {
+    return [];
+  }
+  const data = (await res.json()) as { results: RecordedTokenSummary[] };
   return data.results ?? [];
 }
 

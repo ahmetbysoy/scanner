@@ -460,3 +460,19 @@ export interface PublicTokenSearchResult {
   source: string;
 }
 
+/** Bu sunucunun SQLite veritabanında kayıtlı GERÇEK tarama verisi olan token özeti. */
+export interface RecordedTokenSummary {
+  chainId: SupportedChainId;
+  address: string;
+  symbol: string;
+  name: string;
+  priceUsd: number | null;
+  liquidityUsd: number | null;
+  volume24hUsd: number | null;
+  binanceSymbol: string | null;
+  swapCount: number;
+  transferCount: number;
+  timeframeCount: number;
+  lastBucketTs: number | null;
+}
+

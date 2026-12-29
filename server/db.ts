@@ -9,6 +9,7 @@ import type {
   NormalizedSwapEvent,
   NormalizedTransferEvent,
   PoolInfo,
+  RecordedTokenSummary,
   SignalEventItem,
   SupportedChainId,
   TokenInfo,
@@ -1447,6 +1448,103 @@ export function queryTransfers(chainId: SupportedChainId, tokenAddress: string, 
     source: String(r.source),
     isSwapRelated: Number(r.is_swap_related) === 1,
     confirmationStatus: String(r.confirmation_status) as 'CONFIRMED' | 'LIVE_UNCONFIRMED' | 'REORGED',
+  }));
+}
+
+export function getRecordedTokenRow(
+  chainId: SupportedChainId,
+  tokenAddress: string,
+): Record<string, unknown> | null {
+  const db = getDatabase();
+  const row = db
+    .prepare('SELECT * FROM tokens WHERE chain_id = ? AND LOWER(address) = LOWER(?)')
+    .get(chainId, tokenAddress) as Record<string, unknown> | undefined;
+  return row ?? null;
+}
+
+/** tokens tablosu satırını TokenInfo'ya çevirir (kaydedilmiş gerçek doğrulama verisi). */
+export function tokenInfoFromRow(r: Record<string, unknown>): TokenInfo {
+  return {
+    chainId: Number(r.chain_id) as SupportedChainId,
+    address: String(r.address),
+    symbol: String(r.symbol),
+    name: String(r.name),
+    decimals: Number(r.decimals ?? 18),
+    totalSupplyRaw: r.total_supply_raw === null ? null : String(r.total_supply_raw),
+    totalSupplyFormatted: r.total_supply_formatted === null ? null : Number(r.total_supply_formatted),
+    priceUsd: r.price_usd === null ? null : Number(r.price_usd),
+    priceSource: r.price_source === null ? null : String(r.price_source),
+    priceUpdatedAt: r.price_updated_at === null ? null : Number(r.price_updated_at),
+    liquidityUsd: r.liquidity_usd === null ? null : Number(r.liquidity_usd),
+    volume24hUsd: r.volume_24h_usd === null ? null : Number(r.volume_24h_usd),
+    binanceSymbol: r.binance_symbol === null ? null : String(r.binance_symbol),
+    binanceVerified: Number(r.binance_verified ?? 0) === 1,
+    binanceVerifyNote: String(r.binance_verify_note ?? ''),
+    verifiedAt: r.verified_at === null ? 0 : Number(r.verified_at),
+  };
+}
+
+/** Kayıtlı havuz satırlarını PoolInfo'ya geri yükler (offline görüntüleme modu). */
+export function queryPoolsForToken(chainId: SupportedChainId, tokenAddress: string): PoolInfo[] {
+  const db = getDatabase();
+  const rows = db
+    .prepare(
+      `SELECT * FROM pools WHERE chain_id = ? AND token_address = ?
+       ORDER BY (liquidity_usd IS NULL), liquidity_usd DESC`,
+    )
+    .all(chainId, tokenAddress) as Array<Record<string, unknown>>;
+  return rows.map((r) => {
+    const v = String(r.version);
+    return {
+      chainId: Number(r.chain_id) as SupportedChainId,
+      address: String(r.address),
+      dexId: String(r.dex_id),
+      version: (v === 'V2' || v === 'V3' ? v : 'UNKNOWN') as PoolInfo['version'],
+      token0Address: r.token0_address === null ? null : String(r.token0_address),
+      token1Address: r.token1_address === null ? null : String(r.token1_address),
+      token0Symbol: r.token0_symbol === null ? null : String(r.token0_symbol),
+      token1Symbol: r.token1_symbol === null ? null : String(r.token1_symbol),
+      quoteSymbol: r.quote_symbol === null ? null : String(r.quote_symbol),
+      quoteAddress: r.quote_address === null ? null : String(r.quote_address),
+      reserveToken: r.reserve_token === null ? null : Number(r.reserve_token),
+      reserveQuote: r.reserve_quote === null ? null : Number(r.reserve_quote),
+      liquidityUsd: r.liquidity_usd === null ? null : Number(r.liquidity_usd),
+      volume24hUsd: r.volume_24h_usd === null ? null : Number(r.volume_24h_usd),
+      priceUsd: r.price_usd === null ? null : Number(r.price_usd),
+      source: String(r.source),
+      updatedAt: Number(r.updated_at ?? 0),
+    };
+  });
+}
+
+/** Coin Seç panelindeki "Kayıtlı Coinler" listesi — yalnız gerçek kayıtlı veri. */
+export function listRecordedTokenSummaries(): RecordedTokenSummary[] {
+  const db = getDatabase();
+  const rows = db
+    .prepare(
+      `SELECT t.chain_id, t.address, t.symbol, t.name, t.price_usd, t.liquidity_usd,
+              t.volume_24h_usd, t.binance_symbol,
+         (SELECT COUNT(*) FROM swaps s WHERE s.chain_id = t.chain_id AND s.token_address = t.address) AS swap_count,
+         (SELECT COUNT(*) FROM token_transfers tr WHERE tr.chain_id = t.chain_id AND tr.token_address = t.address) AS transfer_count,
+         (SELECT COUNT(DISTINCT timeframe) FROM indicator_series i WHERE i.chain_id = t.chain_id AND i.token_address = t.address) AS timeframe_count,
+         (SELECT MAX(bucket_ts) FROM indicator_series i WHERE i.chain_id = t.chain_id AND i.token_address = t.address) AS last_bucket_ts
+       FROM tokens t
+       ORDER BY swap_count DESC, transfer_count DESC`,
+    )
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    chainId: Number(r.chain_id) as SupportedChainId,
+    address: String(r.address),
+    symbol: String(r.symbol),
+    name: String(r.name),
+    priceUsd: r.price_usd === null ? null : Number(r.price_usd),
+    liquidityUsd: r.liquidity_usd === null ? null : Number(r.liquidity_usd),
+    volume24hUsd: r.volume_24h_usd === null ? null : Number(r.volume_24h_usd),
+    binanceSymbol: r.binance_symbol === null ? null : String(r.binance_symbol),
+    swapCount: Number(r.swap_count ?? 0),
+    transferCount: Number(r.transfer_count ?? 0),
+    timeframeCount: Number(r.timeframe_count ?? 0),
+    lastBucketTs: r.last_bucket_ts === null ? null : Number(r.last_bucket_ts),
   }));
 }
 

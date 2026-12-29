@@ -22,10 +22,12 @@ import {
 } from './config.ts';
 import {
   getDatabase,
+  getRecordedTokenRow,
   insertSwapEvent,
   insertTransferEvent,
   markBlockReorged,
   queryCheckpoint,
+  queryPoolsForToken,
   queryRelationships,
   querySwapInitiatorCoverage,
   querySwapPricingCoverage,
@@ -46,6 +48,7 @@ import {
   upsertDataSourceHealth,
   upsertPools,
   upsertToken,
+  tokenInfoFromRow,
   upsertTransaction,
   upsertWalletBalance,
 } from './db.ts';
@@ -87,7 +90,7 @@ import { runConfirmationSweep } from './confirmations.ts';
 import { resolveResumeFromBlock } from './resume.ts';
 import { runReorgScenario, runWhaleDetectionScenario } from './testScenarios.ts';
 import { applySignalLifecycle, type SignalEmissionState } from './signalLifecycle.ts';
-import { processPendingSignalOutcomes, saveSignalHistoryBatch } from './signalHistory.ts';
+import { processPendingSignalOutcomes, queryIndicatorCandles, saveSignalHistoryBatch } from './signalHistory.ts';
 import { AlarmNotifier } from './alarms.ts';
 import { evaluateDataQualityGate } from './dataQuality.ts';
 import { buildWalletScorecards } from './scorecard.ts';
@@ -125,6 +128,8 @@ export class WfiTracker {
   private backfillInFlight = false;
   private isScanning = false;
   private scanStatus = 'Henüz token seçilmedi.';
+  /** RPC/borsa ağına erişilemediğinde kayıtlı gerçek veriyle görüntüleme modu. */
+  private offlineRecordedMode = false;
   private walletRows: WalletMetricRow[] = [];
   private relationships: WalletRelationshipEdge[] = [];
   private anomalies: AnomalyEventItem[] = [];
@@ -384,10 +389,78 @@ export class WfiTracker {
   public async setTimeframe(tf: TimeframeKey): Promise<TrackerSnapshot> {
     this.timeframe = tf;
     if (this.activeToken) {
-      await this.refreshOhlcv();
+      if (this.offlineRecordedMode) {
+        // Offline kayıtlı mod: mumlar ağ yerine kayıtlı indicator_series'ten yüklenir.
+        this.ohlcv = this.loadRecordedOhlcv(this.activeToken.chainId, this.activeToken.address, tf);
+      } else {
+        await this.refreshOhlcv();
+      }
       this.recomputeAll();
     }
     return this.getSnapshot();
+  }
+
+  /**
+   * RPC/borsa ağına erişilemediğinde, veritabanında kayıtlı GERÇEK tarama
+   * verisi olan bir token'ı canlı doğrulamaya gerek kalmadan yükler.
+   * Mock veri üretmez; yalnızca önceden kaydedilmiş gerçek verileri gösterir
+   * ve durum mesajıyla canlı akışın kapalı olduğunu açıkça belirtir.
+   */
+  private activateRecordedToken(
+    chainId: SupportedChainId,
+    cleanAddr: string,
+  ): TrackerSnapshot | null {
+    const row = getRecordedTokenRow(chainId, cleanAddr);
+    if (!row) {
+      return null;
+    }
+    const tokenInfo = tokenInfoFromRow(row);
+    this.activeToken = tokenInfo;
+    this.offlineRecordedMode = true;
+
+    this.pools = queryPoolsForToken(chainId, tokenInfo.address);
+    this.poolsByAddress.clear();
+    this.knownPoolSet.clear();
+    for (const p of this.pools) {
+      this.poolsByAddress.set(p.address, p);
+      this.knownPoolSet.add(p.address);
+    }
+
+    this.ohlcv = this.loadRecordedOhlcv(chainId, tokenInfo.address, this.timeframe);
+
+    const cp = queryCheckpoint(chainId, tokenInfo.address);
+    this.reorgEvents = cp?.reorgEvents ?? 0;
+    this.duplicatesPrevented = cp?.duplicatesPrevented ?? 0;
+    this.backfilledBlocks = cp?.backfilledBlocks ?? 0;
+    this.lastProcessedBlock = cp?.lastProcessedBlock ?? null;
+    this.scannedRangeStart = cp?.scannedRangeStart ?? null;
+    this.scannedRangeEnd = cp?.scannedRangeEnd ?? null;
+
+    // Cüzdanlar, ilişkiler, anomaliler ve gösterge serisi kayıtlı DB verisinden kurulur.
+    this.recomputeAll();
+
+    this.isScanning = false;
+    this.scanStatus =
+      'Ağ erişimi yok: kayıtlı GERÇEK veriler gösteriliyor (canlı akış ve yeni tarama kapalı).';
+    return this.getSnapshot();
+  }
+
+  /** Kayıtlı fiyat mumları (indicator_series payload close) → OhlcvCandle (düz OHLC). */
+  private loadRecordedOhlcv(
+    chainId: SupportedChainId,
+    tokenAddress: string,
+    timeframe: TimeframeKey,
+  ): OhlcvCandle[] {
+    // Kayıtlı payload'da yalnız close güvenilirdir; open/high/low = close, volume = 0.
+    return queryIndicatorCandles(chainId, tokenAddress, timeframe).map((c) => ({
+      timestamp: c.timestamp,
+      open: c.close,
+      high: c.close,
+      low: c.close,
+      close: c.close,
+      volume: 0,
+      source: 'Kayıtlı Gerçek Veri (indicator_series)',
+    }));
   }
 
   public async selectToken(params: {
@@ -430,12 +503,24 @@ export class WfiTracker {
     this.failedChunks = 0;
     this.droppedLogsCount = 0;
     this.backfillQueue = [];
+    this.offlineRecordedMode = false;
 
     this.scanStatus = 'Token kontratı zincir üzerinde doğrulanıyor...';
     this.isScanning = true;
 
     // 1. Validate contract on-chain via real RPC
-    const onChainMeta = await readTokenMetadataOnChain(params.chainId, cleanAddr);
+    let onChainMeta: Awaited<ReturnType<typeof readTokenMetadataOnChain>>;
+    try {
+      onChainMeta = await readTokenMetadataOnChain(params.chainId, cleanAddr);
+    } catch (rpcErr) {
+      // RPC'ye ulaşılamıyor (offline/kısıtlı ağ) ve token bu sunucuda kayıtlı
+      // GERÇEK tarama verisine sahipse: kayıtlı veriyle offline moda geç.
+      const recordedSnap = this.activateRecordedToken(params.chainId, cleanAddr);
+      if (recordedSnap) {
+        return recordedSnap;
+      }
+      throw rpcErr;
+    }
     if (mySeq !== this.selectionSeq) {
       return this.getSnapshot();
     }
