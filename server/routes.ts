@@ -13,6 +13,7 @@ import { getTimeframeSeconds } from './config.ts';
 import { queryIndicatorCandles, querySignalHistory } from './signalHistory.ts';
 import { runBacktest } from './backtest.ts';
 import { fetchPublicTrendingTokens, searchPublicTokensDexScreener } from './external.ts';
+import { listRecordedTokenSummaries } from './db.ts';
 import { loadPublicBinanceUsdtSymbols, matchBinanceSymbolForBase } from './publicSymbols.ts';
 import { readTokenMetadataOnChain } from './rpc.ts';
 import type { WfiTracker } from './tracker.ts';
@@ -73,6 +74,16 @@ export function createApiRouter(tracker: WfiTracker): express.Router {
       res.json({ results, warning: searchRes.warning });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Token araması başarısız.' });
+    }
+  });
+
+  // Coin Seç panelindeki "Kayıtlı Coinler" bölümü — yalnız bu sunucuda kayıtlı
+  // GERÇEK tarama verisi olan tokenlar (offline/preview ortamında kullanılabilir).
+  router.get('/api/tokens/recorded', (_req: Request, res: Response) => {
+    try {
+      res.json({ results: listRecordedTokenSummaries() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Kayıtlı tokenlar okunamadı.' });
     }
   });
 
